@@ -50,7 +50,7 @@ import time
 import zlib
 from typing import Any, Callable, Optional
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 SUPPORTED_PROTOCOL_VERSIONS = {"2024-11-05", "2025-03-26", "2025-06-18"}
 
@@ -75,7 +75,7 @@ MODIFIERS = {"shift", "ctrl", "alt", "meta"}
 LOG_LEVELS = {"error", "warning", "script", "shader", "print", "stderr"}
 WAIT_STATES = {"exists", "visible", "gone", "enabled"}
 
-NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
+NAME_RE = re.compile(r"^[^\W_][\w.-]{0,99}$")  # letters (any script), digits, . _ -
 INSTANCE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 COMMAND_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
 RESOLUTION_RE = re.compile(r"^\d{2,5}x\d{2,5}$")
@@ -398,7 +398,7 @@ def _name(params: dict, key: str, required: bool = False) -> Optional[str]:
         value = value[:-4]
     if not NAME_RE.match(value) or ".." in value:
         raise ToolError(
-            f"Parameter '{key}' must be a plain file name (letters, digits, '.', '_', '-'); "
+            f"Parameter '{key}' must be a plain file name (letters in any script, digits, '.', '_', '-'); "
             "files live in the artifacts folder.")
     return value
 
@@ -454,6 +454,8 @@ def validate(tool: str, params: dict[str, Any]) -> dict[str, Any]:
             p["max_width"] = _int(params, "max_width", 16, MAX_COORD)
         if "full_resolution" in params:
             p["full_resolution"] = _bool(params, "full_resolution")
+        if "scale" in params:
+            p["scale"] = _int(params, "scale", 1, 4)
         _name(params, "save_as")
         _bool(params, "return_image", True)
     elif tool == "tap":
@@ -494,6 +496,16 @@ def validate(tool: str, params: dict[str, Any]) -> dict[str, Any]:
         _query(params, p)
         p["clear"] = _bool(params, "clear")
         p["submit"] = _bool(params, "submit")
+    elif tool == "select_option":
+        _query(params, p)
+        if not _has_query(p):
+            p["type"] = "OptionButton"  # the first visible dropdown (under root, if given)
+        if "item" in params:
+            p["item"] = _str(params, "item", 200, required=True)
+        elif "item_index" in params:
+            p["item_index"] = _int(params, "item_index", 0, 9999)
+        else:
+            raise ToolError("select_option needs item (the option's text) or item_index.")
     elif tool == "find_nodes":
         _query(params, p)
         p["limit"] = _int(params, "limit", 1, 200, default=50)
@@ -649,6 +661,7 @@ TOOLS: list[dict[str, Any]] = [
             "region": {"type": "array", "items": _INT, "description": "[x, y, width, height]"},
             "max_width": _INT,
             "full_resolution": {"type": "boolean", "description": "Keep the rendered pixels when the game scales its content (image then differs from tap coordinates)."},
+            "scale": {"type": "integer", "minimum": 1, "maximum": 4, "description": "Zoom the image 1-4x (nearest neighbour) to read small text in a region."},
             "save_as": {"type": "string", "description": "File name in the artifacts folder (.png added)."},
             "return_image": {"type": "boolean", "description": "Default true."},
         }),
@@ -693,6 +706,11 @@ TOOLS: list[dict[str, Any]] = [
         "name": "type_text",
         "description": "Type any text (Unicode, e.g. Chinese) into a field. Pick the field with path/text_match (its placeholder counts) or type into the focused control. clear=true empties it first; submit=true presses enter.",
         "inputSchema": _schema(dict(_QUERY, text=_STR, clear=_BOOL, submit=_BOOL, instance=_INSTANCE), ["text"]),
+    },
+    {
+        "name": "select_option",
+        "description": "Pick an entry of a dropdown (OptionButton) the way a player would, without fighting its popup window: find the dropdown with path/text_match (its current text counts), then item (an entry's text, substring unless exact) or item_index. Emits item_selected like a real pick. Returns the entries.",
+        "inputSchema": _schema(dict(_QUERY, item=_STR, item_index=_INT, instance=_INSTANCE)),
     },
     {
         "name": "key",
@@ -820,6 +838,56 @@ def _error(msg_id: Any, code: int, message: str) -> dict:
             "error": {"code": code, "message": message}}
 
 
+CONNECTION_FAILURES = ("Could not connect", "closed the connection", "Timed out", "connection failed")
+AUDIO_NOISE_RE = re.compile(r"^ALSA lib |drivers/(alsa|pulseaudio)/|All audio drivers failed|at: initialize \(servers/audio/")
+CPP_FRAME_RE = re.compile(r"^\[\d+\] (?!.*res://)")  # C++ frames; GDScript frames name res://
+
+
+def startup_errors(lines: list[str]) -> tuple[list[str], int]:
+    """ERROR/WARNING-ish lines from the first output, minus audio-driver noise
+    (headless and CI machines have no sound card; Godot then uses the dummy
+    driver and the game is fine). Returns (errors, number of noise lines)."""
+    errors: list[str] = []
+    noise = 0
+    for i, text in enumerate(lines):
+        nxt = lines[i + 1] if i + 1 < len(lines) else ""
+        if AUDIO_NOISE_RE.search(text) or (text.startswith(("ERROR", "WARNING")) and AUDIO_NOISE_RE.search(nxt)):
+            noise += 1
+            continue
+        if text.startswith(("ERROR", "SCRIPT ERROR", "USER ERROR")):
+            errors.append(text + (" " + nxt.strip() if nxt.strip().startswith("at:") else ""))
+    return errors, noise
+
+
+def crash_report(instance: str, code: Optional[int], lines: list[str]) -> str:
+    """One readable paragraph about a game that stopped: exit code / signal and
+    the script error and backtrace that led to it (C++ frames left out)."""
+    sig = None
+    for text in lines:
+        m = re.search(r"crashed with signal (\d+)", text)
+        if m:
+            sig = int(m.group(1))
+    if code is not None and code < 0:
+        sig = sig or -code
+    head = f"The game (instance '{instance}') is no longer running: exit code {code}"
+    if sig:
+        try:
+            head += f", crashed with signal {sig} ({signal.Signals(sig).name})"
+        except ValueError:
+            head += f", crashed with signal {sig}"
+    head += "."
+    crash_at = next((i for i, t in enumerate(lines) if "handle_crash" in t), len(lines))
+    start = crash_at
+    for i in range(crash_at - 1, max(-1, crash_at - 40), -1):
+        if lines[i].startswith(("ERROR", "SCRIPT ERROR", "USER ERROR")):
+            start = i
+            break
+    detail = [t for t in lines[start:crash_at] if t.strip() and not CPP_FRAME_RE.match(t.strip())]
+    if not detail:
+        detail = [t for t in lines[-12:] if t.strip() and not CPP_FRAME_RE.match(t.strip())]
+    return (head + " Relaunch it with launch_game.\nLast error before it stopped:\n" + "\n".join(detail[:20]))
+
+
 class Server:
     def __init__(self, bridge_factory: Optional[Callable[[str], BridgeClient]] = None,
                  env: Optional[dict] = None):
@@ -872,6 +940,23 @@ class Server:
                     f"({total} so far). Read them with engine_log(levels=['error','script']).")
         return ""
 
+    def _exit_note(self, instance: str, wait: bool) -> str:
+        """When a game this server started has died, say so (exit code, signal, the
+        script error and GDScript backtrace before the crash) instead of a bare
+        connection error."""
+        game = self.games.get(instance)
+        if game is None:
+            return ""
+        if wait and game.running():
+            try:
+                game.proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                return ""
+        if game.running():
+            return ""
+        game.reader.join(timeout=2)
+        return crash_report(instance, game.proc.poll(), [l["text"] for l in game.output(limit=OUTPUT_LINES)["lines"]])
+
     # -- artifacts --------------------------------------------------------
 
     def artifact_path(self, name: str) -> str:
@@ -912,7 +997,11 @@ class Server:
             method = "game_state" if name == "idle_state" else name
             result = client.call(method, params, timeout=self._timeout(name, params))
         except ToolError as exc:
-            return _tool_text(str(exc) + self._error_note(instance, client), is_error=True)
+            message = str(exc)
+            gone = self._exit_note(instance, wait=any(k in message for k in CONNECTION_FAILURES))
+            if gone:
+                return _tool_text(gone, is_error=True)
+            return _tool_text(message + self._error_note(instance, client), is_error=True)
         note = self._error_note(instance, client)
         if name == "screenshot" and isinstance(result, dict) and result.get("png_base64"):
             return self._screenshot_result(arguments, result, note)
@@ -939,11 +1028,18 @@ class Server:
         if ppu not in (None, 1, 1.0):
             text += (f"; viewport is {result.get('viewport_width')}x{result.get('viewport_height')}, "
                      f"{ppu} image pixels per tap/click coordinate (divide image x/y by {ppu})")
+        elif arguments.get("region"):
+            text += " = viewport pixels"
         else:
             text += " = viewport pixels (image x/y are tap/click coordinates)"
         if (result.get("native_width"), result.get("native_height")) != (result.get("width"), result.get("height")) \
-                and ppu in (1, 1.0):
+                and ppu in (1, 1.0) and not arguments.get("region"):
             text += f"; rendered at {result.get('native_width')}x{result.get('native_height')}, scaled to the viewport"
+        region = arguments.get("region")
+        if isinstance(region, list) and len(region) == 4:
+            text += (f"; region crop: add ({region[0]}, {region[1]}) to image x/y"
+                     + (" after dividing by the zoom" if ppu not in (None, 1, 1.0) else "")
+                     + " to get tap/click coordinates")
         if save_as:
             text += f". Saved to {self._write(save_as, base64.b64decode(result['png_base64']))}"
         content: list[dict] = []
@@ -1070,9 +1166,12 @@ class Server:
             self.seen_errors[instance] = client.last_errors_total or 0
             out["game_info"] = {k: info.get(k) for k in ("godot_version", "current_scene", "viewport_width",
                                                         "viewport_height", "engine_log", "has_mcp_debug")}
-            errors = game.output(contains="ERROR", limit=10)
-            if errors["lines"]:
-                out["startup_errors"] = [l["text"] for l in errors["lines"]]
+            errors, noise = startup_errors([l["text"] for l in game.output(limit=OUTPUT_LINES)["lines"]])
+            if errors:
+                out["startup_errors"] = errors[-10:]
+            if noise:
+                out["startup_noise_skipped"] = (f"{noise} line(s) from the audio driver (no sound device here; "
+                                                "Godot falls back to the dummy driver). See game_output for all.")
         return _tool_text(_json(out), is_error=info is None)
 
     @staticmethod

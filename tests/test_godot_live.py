@@ -119,6 +119,39 @@ class LiveBridgeTest(unittest.TestCase):
         self.assertIn(("text_cut", "CutLabel"), kinds)
         self.assertIn(("offscreen", "Offscreen"), kinds)
 
+    def test_select_option(self):
+        out = self.data("select_option", {"item": "邀請"})
+        self.assertEqual(out["selected"], "好友邀請")
+        self.assertEqual(out["items"], ["好友", "好友邀請", "主城玩家"])
+        self.assertEqual(self.data("game_state", {"key": "picked"})["value"], "好友邀請")
+        self.assertIn("Entries", self.data("select_option", {"item": "沒有"}, ok=False))
+
+    def test_click_prefers_the_button(self):
+        clicked = self.data("click", {"text_match": "建立公會"})
+        self.assertEqual(clicked["target"]["type"], "Button")
+        self.data("wait_for", {"text_match": "建好了", "timeout_ms": 2000})
+
+    def test_hotspots(self):
+        found = self.data("find_nodes", {"text_match": "背包頁"})
+        self.assertEqual(found["nodes"][0]["path"], "hotspot:tab_bag")
+        self.data("click", {"path": "hotspot:tab_bag"})
+        self.data("click", {"text_match": "背包頁"})
+        self.assertEqual(self.data("game_state", {"key": "tab_hits"})["value"], 2)
+        self.data("wait_for", {"path": "hotspot:tab_bag", "timeout_ms": 1000})
+
+    def test_clipped_nodes_and_text(self):
+        below = self.data("find_nodes", {"text_match": "在下面"})["nodes"][0]
+        self.assertEqual(below.get("clipped"), "hidden")
+        self.assertIn("scrolled out of view", self.data("click", {"text_match": "在下面"}, ok=False))
+        audit = self.data("ui_audit")
+        kinds = {(i["kind"], i["path"].rsplit("/", 1)[-1]) for i in audit["issues"]}
+        self.assertIn(("text_clipped", "LongLine"), kinds)
+
+    def test_zoomed_region(self):
+        out = self.call("screenshot", {"region": [400, 120, 140, 26], "scale": 3})
+        png = base64.b64decode(out["content"][0]["data"])
+        self.assertEqual(mcp.png_decode(png)[:2], (420, 78))
+
     def test_async_game_command(self):
         self.assertEqual(self.data("game_command", {"name": "slow"})["result"], {"done": True})
         self.assertIn("unknown command", self.data("game_command", {"name": "nope"}, ok=False))

@@ -9,6 +9,10 @@ var name_field: LineEdit
 var count_button: Button
 var status: Label
 var walker: Sprite2D
+var picked := ""
+var tab_hits := 0
+## a tab drawn in _draw() of a plain Control: no Button exists for it
+const TAB := Rect2(560, 300, 60, 24)
 
 
 func _ready() -> void:
@@ -65,6 +69,58 @@ func _ready() -> void:
 	off.position = Vector2(620, 340)
 	off.size = Vector2(80, 30)
 	ui.add_child(off)
+	# a dropdown
+	var drop := OptionButton.new()
+	drop.name = "Drop"
+	for t in ["好友", "好友邀請", "主城玩家"]:
+		drop.add_item(t)
+	drop.position = Vector2(400, 120)
+	drop.size = Vector2(140, 26)
+	drop.item_selected.connect(func(i: int) -> void: picked = drop.get_item_text(i))
+	ui.add_child(drop)
+	# a description that contains a button's word, placed before the button
+	var desc := Label.new()
+	desc.name = "Desc"
+	desc.text = "按下面的建立公會"
+	desc.position = Vector2(400, 160)
+	ui.add_child(desc)
+	var make := Button.new()
+	make.name = "Make"
+	make.text = "建立公會"
+	make.position = Vector2(400, 190)
+	make.size = Vector2(100, 26)
+	make.pressed.connect(func() -> void: status.text = "建好了")
+	ui.add_child(make)
+	# a clipping list: a long line runs past it, a button sits below its fold
+	var list := ScrollContainer.new()
+	list.name = "List"
+	list.position = Vector2(400, 230)
+	list.size = Vector2(120, 60)
+	ui.add_child(list)
+	var rows := VBoxContainer.new()
+	rows.custom_minimum_size = Vector2(300, 0)
+	list.add_child(rows)
+	var longline := Label.new()
+	longline.name = "LongLine"
+	longline.text = "這一行在清單裡太長被清單切掉了"
+	rows.add_child(longline)
+	var gap := Control.new()
+	gap.custom_minimum_size = Vector2(10, 200)
+	rows.add_child(gap)
+	var below := Button.new()
+	below.name = "Below"
+	below.text = "在下面"
+	rows.add_child(below)
+	var tabs := Control.new()
+	tabs.name = "Tabs"
+	tabs.set_anchors_preset(Control.PRESET_FULL_RECT)
+	tabs.mouse_filter = Control.MOUSE_FILTER_PASS
+	tabs.draw.connect(func() -> void: tabs.draw_rect(TAB, Color.CORNFLOWER_BLUE))
+	tabs.gui_input.connect(func(e: InputEvent) -> void:
+		if e is InputEventMouseButton and e.pressed and TAB.has_point(e.position):
+			tab_hits += 1)
+	ui.add_child(tabs)
+	ui.move_child(tabs, 0)
 	walker = Sprite2D.new()
 	walker.name = "Walker"
 	walker.position = Vector2(100, 300)
