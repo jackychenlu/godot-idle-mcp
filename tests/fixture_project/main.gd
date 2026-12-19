@@ -111,6 +111,26 @@ func _ready() -> void:
 	below.name = "Below"
 	below.text = "在下面"
 	rows.add_child(below)
+	# a list inside a clipping panel: the button fits the list but not the panel
+	var outer := Panel.new()
+	outer.name = "Outer"
+	outer.clip_contents = true
+	outer.position = Vector2(560, 230)
+	outer.size = Vector2(80, 20)
+	ui.add_child(outer)
+	var inner := ScrollContainer.new()
+	inner.name = "Inner"
+	inner.size = Vector2(80, 60)
+	outer.add_child(inner)
+	var inner_rows := VBoxContainer.new()
+	inner.add_child(inner_rows)
+	var pad := Control.new()
+	pad.custom_minimum_size = Vector2(10, 30)
+	inner_rows.add_child(pad)
+	var nested := Button.new()
+	nested.name = "Nested"
+	nested.text = "藏在面板下"
+	inner_rows.add_child(nested)
 	var tabs := Control.new()
 	tabs.name = "Tabs"
 	tabs.set_anchors_preset(Control.PRESET_FULL_RECT)

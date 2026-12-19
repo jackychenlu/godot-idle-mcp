@@ -1204,15 +1204,22 @@ func _rect_list(r: Rect2) -> Array:
 
 
 ## Inside a scroll container or a clipping parent: off-screen there is normal.
-## The visible area of the nearest clipping parent (a scroll list, a panel
-## with clip_contents), or an empty rect when nothing clips the control.
+## The area left visible by every clipping ancestor (scroll lists, panels
+## with clip_contents) intersected, or an empty rect when nothing clips the
+## control. Fully clipped away: a zero-size rect at the first overlap point.
 func _clip_rect(c: Control) -> Rect2:
 	var up := c.get_parent()
+	var clip := Rect2()
+	var any := false
 	while up:
 		if up is Control and (up is ScrollContainer or (up as Control).clip_contents):
-			return _screen_rect(up as Control)
+			var r := _screen_rect(up as Control)
+			clip = r if not any else clip.intersection(r)
+			any = true
 		up = up.get_parent()
-	return Rect2()
+	if any and clip.size.x <= 0:
+		clip.size = Vector2(0.001, 0.001)  # nothing visible, but still "clipped"
+	return clip
 
 
 func _clipped_away(c: Control) -> bool:

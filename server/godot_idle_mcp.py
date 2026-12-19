@@ -838,7 +838,7 @@ def _error(msg_id: Any, code: int, message: str) -> dict:
             "error": {"code": code, "message": message}}
 
 
-CONNECTION_FAILURES = ("Could not connect", "closed the connection", "Timed out", "connection failed")
+CONNECTION_FAILURES = ("Could not connect", "closed the connection", "waiting for the Godot bridge", "connection failed")
 AUDIO_NOISE_RE = re.compile(r"^ALSA lib |drivers/(alsa|pulseaudio)/|All audio drivers failed|at: initialize \(servers/audio/")
 CPP_FRAME_RE = re.compile(r"^\[\d+\] (?!.*res://)")  # C++ frames; GDScript frames name res://
 

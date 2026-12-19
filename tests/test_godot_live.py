@@ -146,11 +146,22 @@ class LiveBridgeTest(unittest.TestCase):
         audit = self.data("ui_audit")
         kinds = {(i["kind"], i["path"].rsplit("/", 1)[-1]) for i in audit["issues"]}
         self.assertIn(("text_clipped", "LongLine"), kinds)
+        nested = self.data("find_nodes", {"text_match": "藏在面板下"})["nodes"][0]
+        self.assertEqual(nested.get("clipped"), "hidden")
+        self.assertIn("scrolled out of view", self.data("click", {"text_match": "藏在面板下"}, ok=False))
 
     def test_zoomed_region(self):
         out = self.call("screenshot", {"region": [400, 120, 140, 26], "scale": 3})
         png = base64.b64decode(out["content"][0]["data"])
         self.assertEqual(mcp.png_decode(png)[:2], (420, 78))
+
+    def test_wait_timeout_is_not_a_crash(self):
+        import time
+        t0 = time.time()
+        text = self.data("wait_for", {"text_match": "不存在的字", "timeout_ms": 300}, ok=False)
+        self.assertIn("Timed out after 300 ms", text)
+        self.assertNotIn("no longer running", text)
+        self.assertLess(time.time() - t0, 1.5)
 
     def test_async_game_command(self):
         self.assertEqual(self.data("game_command", {"name": "slow"})["result"], {"done": True})
