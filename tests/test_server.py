@@ -1,22 +1,27 @@
 """Tests for the godot-idle-mcp server with a mock Godot bridge.
 
 Run from the project root:  python3 -m unittest discover -s tests -v
+(The live tests in test_godot_live.py are skipped unless GODOT_BIN is set.)
 """
 
 import base64
 import json
 import os
 import socket
+import struct
 import subprocess
 import sys
+import tempfile
+import textwrap
 import threading
 import unittest
+import zlib
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "server"))
 import godot_idle_mcp as mcp  # noqa: E402
 
 TOKEN = "test-token-123"
-FAKE_PNG = base64.b64encode(b"\x89PNG\r\n\x1a\nfake").decode()
+FAKE_PNG = base64.b64encode(mcp.png_encode(2, 2, b"\x00\x00\x00\xff" * 4)).decode()
 
 
 class MockBridge(threading.Thread):
@@ -30,6 +35,7 @@ class MockBridge(threading.Thread):
         self.sock.listen(5)
         self.port = self.sock.getsockname()[1]
         self.requests = []
+        self.errors_total = 0
 
     def run(self):
         while True:
@@ -51,15 +57,17 @@ class MockBridge(threading.Thread):
                 if req.get("token") != TOKEN:
                     resp = {"ok": False, "error": "Invalid token."}
                 elif req["method"] == "ping":
-                    resp = {"ok": True, "result": {"pong": True, "bridge_version": "0.1.0"}}
+                    resp = {"ok": True, "result": {"pong": True, "bridge_version": "0.2.0"}}
                 elif req["method"] == "screenshot":
                     resp = {"ok": True, "result": {
-                        "png_base64": FAKE_PNG, "width": 1080, "height": 1920}}
-                elif req["method"] == "idle_state":
-                    resp = {"ok": False, "error": "idle_state not implemented: ..."}
+                        "png_base64": FAKE_PNG, "width": 2, "height": 2,
+                        "viewport_width": 2, "viewport_height": 2}}
+                elif req["method"] == "game_state":
+                    resp = {"ok": False, "error": "game state not implemented: ..."}
                 else:
                     resp = {"ok": True, "result": {"method": req["method"],
                                                    "params": req["params"]}}
+                resp["errors_total"] = self.errors_total
                 conn.sendall((json.dumps(resp) + "\n").encode())
 
     def stop(self):
@@ -71,59 +79,99 @@ class ServerTest(unittest.TestCase):
     def setUpClass(cls):
         cls.bridge = MockBridge()
         cls.bridge.start()
+        cls.tmp = tempfile.mkdtemp(prefix="godot-idle-mcp-test-")
 
     @classmethod
     def tearDownClass(cls):
         cls.bridge.stop()
 
-    def factory(self, token=TOKEN, port=None):
-        return lambda: mcp.BridgeClient("127.0.0.1", port or self.bridge.port, token, timeout=3)
+    def server(self, token=TOKEN, port=None):
+        return mcp.Server(
+            bridge_factory=lambda _i: mcp.BridgeClient("127.0.0.1", port or self.bridge.port, token, timeout=3),
+            env={"GODOT_IDLE_MCP_ARTIFACTS": os.path.join(self.tmp, "artifacts")})
 
-    def call(self, name, arguments=None, **kw):
-        resp = mcp.handle_message(
+    def call(self, name, arguments=None, server=None, **kw):
+        server = server or self.server(**kw)
+        resp = server.handle_message(
             {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-             "params": {"name": name, "arguments": arguments or {}}},
-            self.factory(**kw))
+             "params": {"name": name, "arguments": arguments or {}}})
         return resp["result"]
 
     def test_initialize(self):
-        resp = mcp.handle_message(
+        resp = self.server().handle_message(
             {"jsonrpc": "2.0", "id": 0, "method": "initialize",
-             "params": {"protocolVersion": "2024-11-05"}}, self.factory())
+             "params": {"protocolVersion": "2024-11-05"}})
         self.assertEqual(resp["result"]["protocolVersion"], "2024-11-05")
         self.assertEqual(resp["result"]["serverInfo"]["name"], "godot-idle-mcp")
+        self.assertEqual(resp["result"]["serverInfo"]["version"], mcp.VERSION)
+
+    def test_legacy_handle_message_still_works(self):
+        resp = mcp.handle_message(
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+             "params": {"name": "ping", "arguments": {}}},
+            lambda: mcp.BridgeClient("127.0.0.1", self.bridge.port, TOKEN, timeout=3))
+        self.assertFalse(resp["result"]["isError"])
 
     def test_notification_gets_no_response(self):
-        self.assertIsNone(mcp.handle_message(
-            {"jsonrpc": "2.0", "method": "notifications/initialized"}, self.factory()))
+        self.assertIsNone(self.server().handle_message(
+            {"jsonrpc": "2.0", "method": "notifications/initialized"}))
 
     def test_unknown_method_is_error(self):
-        resp = mcp.handle_message(
-            {"jsonrpc": "2.0", "id": 9, "method": "bogus/method"}, self.factory())
+        resp = self.server().handle_message({"jsonrpc": "2.0", "id": 9, "method": "bogus/method"})
         self.assertEqual(resp["error"]["code"], -32601)
 
     def test_tools_list(self):
-        resp = mcp.handle_message(
-            {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, self.factory())
+        resp = self.server().handle_message({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
         names = [t["name"] for t in resp["result"]["tools"]]
-        self.assertEqual(len(names), 12)
-        for expected in ("ping", "screenshot", "tap", "idle_state", "advance_offline"):
+        self.assertEqual(len(names), len(set(names)))
+        for expected in ("ping", "screenshot", "tap", "idle_state", "advance_offline",
+                         "find_nodes", "click", "type_text", "action", "wait_for", "ui_audit",
+                         "game_state", "game_command", "engine_log", "screenshot_compare",
+                         "launch_game", "stop_game", "game_output", "set_paused"):
             self.assertIn(expected, names)
         for tool in resp["result"]["tools"]:
             self.assertIn("inputSchema", tool)
+            self.assertEqual(tool["inputSchema"]["type"], "object")
 
     def test_ping_round_trip(self):
         result = self.call("ping")
         self.assertFalse(result["isError"])
         self.assertIn("pong", result["content"][0]["text"])
 
-    def test_screenshot_returns_image_content(self):
-        result = self.call("screenshot")
+    def test_screenshot_returns_image_content_and_saves(self):
+        result = self.call("screenshot", {"save_as": "first.png"})
         self.assertFalse(result["isError"])
         image = result["content"][0]
         self.assertEqual(image["type"], "image")
         self.assertEqual(image["mimeType"], "image/png")
         self.assertEqual(image["data"], FAKE_PNG)
+        self.assertTrue(os.path.isfile(os.path.join(self.tmp, "artifacts", "first.png")))
+        only_saved = self.call("screenshot", {"save_as": "second", "return_image": False})
+        self.assertEqual([c["type"] for c in only_saved["content"]], ["text"])
+
+    def test_screenshot_rejects_paths(self):
+        before = len(self.bridge.requests)
+        for bad in ("../x", "a/b", "/etc/passwd", ".hidden", "a\\b", "名字"):
+            with self.subTest(name=bad):
+                self.assertTrue(self.call("screenshot", {"save_as": bad})["isError"])
+        self.assertEqual(len(self.bridge.requests), before)
+
+    def test_screenshot_compare_flow(self):
+        server = self.server()
+        first = self.call("screenshot_compare", {"baseline": "base"}, server=server)
+        self.assertIn("baseline_written", first["content"][-1]["text"])
+        same = json.loads(self.call("screenshot_compare", {"baseline": "base"}, server=server)["content"][-1]["text"])
+        self.assertTrue(same["passed"])
+        self.assertEqual(same["changed_pixels"], 0)
+        other = mcp.png_encode(2, 2, b"\xff\xff\xff\xff" + b"\x00\x00\x00\xff" * 3)
+        with open(os.path.join(self.tmp, "artifacts", "other.png"), "wb") as fh:
+            fh.write(other)
+        diff = self.call("screenshot_compare", {"baseline": "base", "current": "other"}, server=server)
+        self.assertEqual(diff["content"][0]["type"], "image")
+        data = json.loads(diff["content"][-1]["text"])
+        self.assertFalse(data["passed"])
+        self.assertEqual(data["changed_pixels"], 1)
+        self.assertEqual(data["changed_box"], [0, 0, 1, 1])
 
     def test_wrong_token(self):
         result = self.call("ping", token="wrong")
@@ -141,24 +189,47 @@ class ServerTest(unittest.TestCase):
         self.assertTrue(result["isError"])
         self.assertIn("debug build", result["content"][0]["text"])
 
-    def test_unimplemented_idle_state_passes_through(self):
-        result = self.call("idle_state")
-        self.assertTrue(result["isError"])
-        self.assertIn("not implemented", result["content"][0]["text"])
+    def test_unimplemented_state_passes_through(self):
+        for tool in ("idle_state", "game_state"):
+            result = self.call(tool)
+            self.assertTrue(result["isError"])
+            self.assertIn("not implemented", result["content"][0]["text"])
+        self.assertEqual(self.bridge.requests[-1]["method"], "game_state")
 
     def test_parameter_validation(self):
         cases = [
             ("tap", {"x": -1, "y": 10}),
             ("tap", {"x": "left", "y": 10}),
+            ("tap", {"x": 1, "y": 1, "button": 9}),
             ("swipe", {"x1": 0, "y1": 0, "x2": 1, "y2": 1, "duration_ms": 99999}),
             ("key", {"name": "f13"}),
+            ("key", {"name": "a", "modifiers": ["hyper"]}),
+            ("key", {"name": "中"}),
+            ("key", {"name": "a", "hold_ms": 999999}),
+            ("action", {}),
+            ("type_text", {"text": "x" * 5000}),
+            ("type_text", {}),
+            ("click", {}),
+            ("click", {"text_match": 5}),
+            ("find_nodes", {"limit": 0}),
+            ("wait_for", {}),
+            ("wait_for", {"timeout_ms": 999999, "ms": 1}),
+            ("wait_for", {"property": "visible", "equals": True}),
+            ("wait_for", {"state_key": "gold"}),
+            ("wait_for", {"text_match": "OK", "state": "shiny"}),
             ("set_time_scale", {"scale": 100}),
             ("set_time_scale", {"scale": 0}),
+            ("set_paused", {}),
             ("advance_offline", {"seconds": 99999999}),
             ("scene_tree", {"max_depth": 99}),
             ("node_state", {"path": ""}),
             ("node_state", {"path": "/root/Main", "properties": ["x"] * 40}),
+            ("game_command", {"name": "rm -rf /"}),
+            ("game_command", {"name": "ok", "args": [1]}),
+            ("engine_log", {"levels": ["fatal"]}),
             ("recent_logs", {"limit": 0}),
+            ("screenshot", {"region": [0, 0, 0, 10]}),
+            ("ping", {"instance": "Bad Name"}),
         ]
         before = len(self.bridge.requests)
         for name, args in cases:
@@ -172,12 +243,41 @@ class ServerTest(unittest.TestCase):
         result = self.call("tap", {"x": 100, "y": 200, "extra": "dropped"})
         self.assertFalse(result["isError"])
         sent = self.bridge.requests[-1]
-        self.assertEqual(sent["params"], {"x": 100.0, "y": 200.0})
+        self.assertEqual(sent["params"], {"x": 100.0, "y": 200.0, "button": 1,
+                                          "double": False, "touch": False, "hold_ms": 0})
+        self.call("click", {"text_match": "開始", "exact": True, "index": 1, "secret": 1})
+        self.assertEqual(self.bridge.requests[-1]["params"],
+                         {"text_match": "開始", "exact": True, "index": 1, "button": 1,
+                          "double": False, "touch": False, "hold_ms": 0})
+        self.call("wait_for", {"state_key": "screen", "equals": "town", "timeout_ms": 500})
+        self.assertEqual(self.bridge.requests[-1]["params"],
+                         {"state_key": "screen", "equals": "town", "timeout_ms": 500})
+        self.call("type_text", {"text": "測試兔", "path": "/root/A/Name", "submit": True})
+        self.assertEqual(self.bridge.requests[-1]["params"]["text"], "測試兔")
+
+    def test_new_engine_errors_are_announced_once(self):
+        server = self.server()
+        self.bridge.errors_total = 0
+        self.assertNotIn("engine error", self.call("ping", server=server)["content"][0]["text"])
+        self.bridge.errors_total = 2
+        text = self.call("ping", server=server)["content"][0]["text"]
+        self.assertIn("2 new engine error", text)
+        self.assertNotIn("engine error", self.call("ping", server=server)["content"][0]["text"])
+        self.bridge.errors_total = 0
 
     def test_unknown_tool(self):
         result = self.call("eval_code", {"code": "OS.execute(...)"})
         self.assertTrue(result["isError"])
         self.assertIn("Unknown tool", result["content"][0]["text"])
+
+    def test_instances_from_env(self):
+        server = mcp.Server(env={"GODOT_IDLE_MCP_TOKEN": TOKEN,
+                                 "GODOT_IDLE_MCP_INSTANCES": f"leader={self.bridge.port}, member=1"})
+        ok = self.call("ping", {"instance": "leader"}, server=server)
+        self.assertFalse(ok["isError"])
+        self.assertTrue(self.call("ping", {"instance": "member"}, server=server)["isError"])
+        unknown = self.call("ping", {"instance": "ghost"}, server=server)
+        self.assertIn("Unknown instance", unknown["content"][0]["text"])
 
     def test_stdio_end_to_end(self):
         server_py = os.path.join(os.path.dirname(__file__), "..", "server",
@@ -207,6 +307,139 @@ class ServerTest(unittest.TestCase):
             proc.stdin.close()
             proc.stdout.close()
             proc.wait(timeout=5)
+
+
+FAKE_GODOT = textwrap.dedent('''
+    import json, os, socket, sys
+    print("fake godot", " ".join(sys.argv[1:]), flush=True)
+    if "--crash" in sys.argv:
+        print("ERROR: boom", flush=True)
+        sys.exit(3)
+    s = socket.socket()
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(("127.0.0.1", int(os.environ["GODOT_IDLE_MCP_PORT"])))
+    s.listen(5)
+    print("[godot-idle-mcp] bridge listening", flush=True)
+    while True:
+        c, _ = s.accept()
+        data = b""
+        while b"\\n" not in data:
+            data += c.recv(4096)
+        req = json.loads(data.split(b"\\n")[0])
+        ok = req["token"] == os.environ["GODOT_IDLE_MCP_TOKEN"]
+        c.sendall((json.dumps({"ok": ok, "result": {"godot_version": "fake", "method": req["method"]},
+                              "error": "Invalid token.", "errors_total": 0}) + "\\n").encode())
+        c.close()
+''')
+
+
+class LaunchTest(unittest.TestCase):
+    """launch_game / game_output / stop_game with a fake Godot binary."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="godot-idle-mcp-launch-")
+        project = os.path.join(self.tmp, "project")
+        os.makedirs(project)
+        open(os.path.join(project, "project.godot"), "w").close()
+        fake = os.path.join(self.tmp, "fake_godot.py")
+        with open(fake, "w") as fh:
+            fh.write(FAKE_GODOT)
+        self.server = mcp.Server(env={
+            "GODOT_PROJECT": project,
+            "GODOT_BIN": fake,
+            "GODOT_IDLE_MCP_WRAPPER": f"{sys.executable} -I",
+            "PATH": os.environ.get("PATH", ""),
+        })
+
+    def tearDown(self):
+        self.server.stop_all()
+
+    def call(self, name, args=None):
+        return self.server.call_tool(name, args or {})
+
+    def test_launch_talk_output_stop(self):
+        out = self.call("launch_game", {"args": ["--server=http://127.0.0.1:1"], "resolution": "800x600",
+                                        "clean_user_data": True, "wait_ready_ms": 10000})
+        self.assertFalse(out["isError"], out)
+        data = json.loads(out["content"][0]["text"])
+        self.assertTrue(data["ready"])
+        self.assertIn("-- --server=http://127.0.0.1:1", data["command"])
+        self.assertIn("--resolution 800x600", data["command"])
+        self.assertTrue(os.path.isdir(data["user_data"]))
+        # the random token the server made reaches the game and is used for calls
+        self.assertFalse(self.call("ping")["isError"])
+        second = self.call("launch_game", {"instance": "member", "wait_ready_ms": 10000})
+        self.assertFalse(second["isError"])
+        self.assertNotEqual(json.loads(second["content"][0]["text"])["port"], data["port"])
+        self.assertFalse(self.call("ping", {"instance": "member"})["isError"])
+        lines = json.loads(self.call("game_output", {"contains": "fake godot"})["content"][0]["text"])
+        self.assertEqual(len(lines["lines"]), 1)
+        stopped = self.call("stop_game", {"instance": "member"})
+        self.assertFalse(stopped["isError"])
+        self.assertTrue(self.call("game_output", {"instance": "member"})["isError"])
+
+    def test_crash_before_ready_shows_output(self):
+        out = self.call("launch_game", {"args": ["--crash"], "wait_ready_ms": 10000})
+        self.assertTrue(out["isError"])
+        self.assertIn("ERROR: boom", out["content"][0]["text"])
+
+    def test_launch_validation(self):
+        for args in ({"args": "--x"}, {"args": ["a"] * 40}, {"resolution": "big"},
+                     {"port": 80}, {"instance": "../x"}):
+            with self.subTest(args=args):
+                self.assertTrue(self.call("launch_game", args)["isError"])
+
+    def test_launch_needs_project(self):
+        server = mcp.Server(env={})
+        self.assertIn("GODOT_PROJECT", server.call_tool("launch_game", {})["content"][0]["text"])
+
+
+def _chunk(kind, body):
+    return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
+
+
+class PngTest(unittest.TestCase):
+    def test_round_trip(self):
+        pixels = bytes((x * 7 + y * 13) % 256 for y in range(5) for x in range(6 * 4))
+        png = mcp.png_encode(6, 5, pixels)
+        self.assertEqual(mcp.png_decode(png), (6, 5, bytearray(pixels)))
+
+    def test_decodes_every_filter_rgb(self):
+        # one row per PNG filter type, RGB without alpha, as other encoders write them
+        row = bytes([1, 2, 3, 4, 5, 6, 7, 8, 9])
+        raw = bytearray()
+        prev = bytes(9)
+        for ftype in range(5):
+            raw.append(ftype)
+            for x in range(9):
+                a = row[x - 3] if x >= 3 else 0
+                b = prev[x]
+                c = prev[x - 3] if x >= 3 else 0
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                pred = [0, a, b, (a + b) >> 1,
+                        a if pa <= pb and pa <= pc else (b if pb <= pc else c)][ftype]
+                raw.append((row[x] - pred) & 255)
+            prev = row
+        png = (b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", struct.pack(">IIBBBBB", 3, 5, 8, 2, 0, 0, 0))
+               + _chunk(b"IDAT", zlib.compress(bytes(raw))) + _chunk(b"IEND", b""))
+        w, h, rgba = mcp.png_decode(png)
+        self.assertEqual((w, h), (3, 5))
+        expected = bytes([1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255]) * 5
+        self.assertEqual(bytes(rgba), expected)
+
+    def test_compare_threshold_and_size(self):
+        a = mcp.png_encode(2, 1, b"\x10\x10\x10\xff\x10\x10\x10\xff")
+        b = mcp.png_encode(2, 1, b"\x14\x10\x10\xff\x90\x10\x10\xff")
+        result = mcp.compare_images(a, b, threshold=16)
+        self.assertEqual(result["changed_pixels"], 1)
+        self.assertEqual(result["changed_box"], [1, 0, 1, 1])
+        c = mcp.png_encode(1, 1, b"\x00\x00\x00\xff")
+        self.assertFalse(mcp.compare_images(a, c, 16)["same_size"])
+
+    def test_rejects_non_png(self):
+        with self.assertRaises(mcp.ToolError):
+            mcp.png_decode(b"GIF89a....")
 
 
 if __name__ == "__main__":
