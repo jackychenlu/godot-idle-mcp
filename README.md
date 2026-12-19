@@ -2,7 +2,7 @@
 
 讓 AI agent 實際「玩」你的 Godot 遊戲來測試：看畫面、照字找按鈕點、打中文、按住方向鍵走路、等畫面切換、抓引擎錯誤、比對截圖，還能自己開關遊戲、同時開兩個客戶端測多人。原本為放置遊戲做的離線收益模擬也保留。
 
-> **English summary:** An original MCP server + Godot debug bridge for AI play-testing. Python 3 stdlib only (zero dependencies), Godot 4.5+ addon (4.7 tested), localhost-only TCP with token auth, debug builds only, no eval. 26 tools: find/click nodes by visible text, Unicode typing, input actions with hold, wait_for conditions, engine error capture, UI audit, screenshot baselines + diffs, game-defined state and commands, and launching/stopping several game instances. MIT licensed.
+> **English summary:** An original MCP server + Godot debug bridge for AI play-testing. Python 3 stdlib only (zero dependencies), Godot 4.5+ addon (4.7 tested), localhost-only TCP with token auth, debug builds only, no eval. 27 tools: find/click nodes by visible text (plus game-declared hotspots for custom-drawn UI), dropdown picks, Unicode typing, input actions with hold, wait_for conditions, engine error capture, UI audit, screenshot baselines + diffs, game-defined state and commands, and launching/stopping several game instances. MIT licensed.
 
 ## 架構
 
@@ -72,7 +72,7 @@ env = { GODOT_BIN = "/path/to/godot", GODOT_PROJECT = "/path/to/your/game" }
 
 需求：Python 3.9+，不需要 pip install 任何東西。Godot 4.5+（引擎錯誤擷取用到 4.5 的 `Logger`；4.0–4.4 其他工具照常可用）。
 
-## 工具清單（26 個）
+## 工具清單（27 個）
 
 **開關遊戲**
 
@@ -87,11 +87,11 @@ env = { GODOT_BIN = "/path/to/godot", GODOT_PROJECT = "/path/to/your/game" }
 | 工具 | 用途 |
 |---|---|
 | `game_info` | 版本、場景、viewport／視窗大小與縮放、FPS、暫停、焦點／游標下的控制項、專案的 Input Map 動作、autoload、遊戲提供的指令 |
-| `screenshot(region, max_width, save_as, full_resolution)` | 截圖。**圖片像素 = 點擊座標**，遊戲有縮放（手機版放大 2 倍等）時也一樣。`save_as` 存到 artifacts 資料夾 |
+| `screenshot(region, max_width, save_as, full_resolution, scale)` | 截圖。**圖片像素 = 點擊座標**，遊戲有縮放（手機版放大 2 倍等）時也一樣。`region` 裁切時回應會說要加回多少座標；`scale` 2–4 倍放大（最近鄰）看清楚小字。`save_as` 存到 artifacts 資料夾，可用中文檔名 |
 | `screenshot_compare(baseline, threshold, max_changed_ratio, update_baseline)` | 視覺回歸：跟基準圖比，回報變動比例與範圍，存紅色標示的差異圖 |
-| `find_nodes(text_match, name, type, group, root, interactive_only)` | 照玩家看到的字（按鈕、標籤、輸入框提示字、tooltip）、名稱、型別找節點，回傳路徑、文字、範圍與中心座標。整棵樹都搜，包含 autoload 裡的 UI |
+| `find_nodes(text_match, name, type, group, root, interactive_only)` | 照玩家看到的字（按鈕、標籤、輸入框提示字、tooltip）、名稱、型別找節點，回傳路徑、文字、範圍與中心座標。整棵樹都搜，包含 autoload 裡的 UI，也包含遊戲宣告的熱區（自己畫的分頁列、地圖上的 NPC，見下面 `mcp_get_hotspots`）。圖片按鈕附貼圖檔名；被捲動清單切掉的節點標 `clipped` |
 | `scene_tree(root, visible_only)` / `node_state(path, properties)` | 場景樹與節點屬性（唯讀） |
-| `ui_audit(root)` | 檢查畫面上看得到的問題：字被框切掉、按鈕或輸入框跑出畫面、按鈕互相蓋住、大小為 0 的可點控制項 |
+| `ui_audit(root)` | 檢查畫面上看得到的問題：字被框切掉（`text_cut`）、字比自己的框長而畫到框外（`text_overflow`）、字被外層清單／面板切掉（`text_clipped`）、按鈕或輸入框跑出畫面、按鈕互相蓋住、大小為 0 的可點控制項 |
 | `game_state(key)` | 遊戲自己提供的狀態摘要（`mcp_get_state()`），`key` 取其中一項，如 `char.level` |
 | `engine_log(levels, contains, since_id)` | 遊戲內擷取的 SCRIPT ERROR、push_error、push_warning、print，附腳本位置 |
 
@@ -101,6 +101,7 @@ env = { GODOT_BIN = "/path/to/godot", GODOT_PROJECT = "/path/to/your/game" }
 |---|---|
 | `click(text_match / path …)` | 照字或路徑找到就點中心，用真的滑鼠事件。藏起來、停用、在畫面外會直接報錯；點下去時游標下是別的控制項會警告（被蓋住、z-order、mouse_filter 問題） |
 | `tap(x, y)` / `swipe(...)` | 用座標點、拖。`touch=true` 改送觸控事件（手機 UI），`hold_ms` 長按 |
+| `select_option(item / item_index, text_match / path)` | 下拉選單（OptionButton）選一項，像玩家選一樣觸發 `item_selected`；彈出的選單是另一個視窗，點座標不可靠，用這個。回傳所有選項 |
 | `type_text(text, text_match / path, clear, submit)` | 輸入任何文字（中文名字也可以）到指定欄位或目前焦點 |
 | `key(name, modifiers, hold_ms)` | 按鍵，可加 ctrl/shift/alt，可長按 |
 | `action(name, hold_ms)` | 按住專案 Input Map 的動作（例如 `move_left` 900 毫秒走路），輪詢 `Input.is_action_pressed` 的程式也吃得到 |
@@ -121,6 +122,7 @@ env = { GODOT_BIN = "/path/to/godot", GODOT_PROJECT = "/path/to/your/game" }
 | 方法 | 給哪個工具 |
 |---|---|
 | `mcp_get_state() -> Dictionary` | `game_state`、`idle_state`、`wait_for(state_key=...)` |
+| `mcp_get_hotspots() -> Array` | 沒有 Control 的可點東西：`[{text, rect: [x, y, w, h], id?, kind?}]`（viewport 座標）。`find_nodes`／`click`／`wait_for` 會把它們當成 `type: "Hotspot"`、路徑 `hotspot:<id>` 的節點 |
 | `mcp_list_commands() -> Array` | `game_info.game_commands`（讓 agent 知道有哪些指令） |
 | `mcp_command(name, args) -> Variant` | `game_command`，可以是 coroutine（等伺服器回應再回傳）；回傳只有 `{"error": "..."}` 時當成失敗 |
 | `mcp_advance_offline(seconds) -> Dictionary` | `advance_offline` |
@@ -175,7 +177,7 @@ python3 -m unittest tests.test_godot_live -v
 
 ## 限制
 
-- 自己畫的 UI（一個控制項用 `_draw` 畫出整排按鈕、用 `gui_input` 判斷點哪裡）`find_nodes` 找不到個別按鈕；agent 要看截圖用 `tap(x, y)`。能的話把每個按鈕做成獨立 Control，或加 `mcp_text` meta。
+- 自己畫的 UI（一個控制項用 `_draw` 畫出整排按鈕、用 `gui_input` 判斷點哪裡）`find_nodes` 找不到個別按鈕：在 `mcp_debug` 節點實作 `mcp_get_hotspots()` 列出它們的字與範圍，agent 就能照字點；不想實作就只能看截圖用 `tap(x, y)`。
 - `wait_for(changed=true)` 跟呼叫當下的值比；如果動作在呼叫前就完成了，請改用 `equals`。
 - swipe 的拖曳事件是合成的；若你的 UI 用 `gui_input` 判斷手勢，可能需要實測確認行為一致。
 - 一次呼叫一條 TCP 連線，簡單但不適合高頻輪詢；要等東西請用 `wait_for`（在遊戲裡每幀檢查）。

@@ -57,7 +57,7 @@ class MockBridge(threading.Thread):
                 if req.get("token") != TOKEN:
                     resp = {"ok": False, "error": "Invalid token."}
                 elif req["method"] == "ping":
-                    resp = {"ok": True, "result": {"pong": True, "bridge_version": "0.2.0"}}
+                    resp = {"ok": True, "result": {"pong": True, "bridge_version": "0.3.0"}}
                 elif req["method"] == "screenshot":
                     resp = {"ok": True, "result": {
                         "png_base64": FAKE_PNG, "width": 2, "height": 2,
@@ -127,7 +127,7 @@ class ServerTest(unittest.TestCase):
         for expected in ("ping", "screenshot", "tap", "idle_state", "advance_offline",
                          "find_nodes", "click", "type_text", "action", "wait_for", "ui_audit",
                          "game_state", "game_command", "engine_log", "screenshot_compare",
-                         "launch_game", "stop_game", "game_output", "set_paused"):
+                         "launch_game", "stop_game", "game_output", "set_paused", "select_option"):
             self.assertIn(expected, names)
         for tool in resp["result"]["tools"]:
             self.assertIn("inputSchema", tool)
@@ -151,10 +151,32 @@ class ServerTest(unittest.TestCase):
 
     def test_screenshot_rejects_paths(self):
         before = len(self.bridge.requests)
-        for bad in ("../x", "a/b", "/etc/passwd", ".hidden", "a\\b", "名字"):
+        for bad in ("../x", "a/b", "/etc/passwd", ".hidden", "a\\b", "_x", "名字/x", "a b"):
             with self.subTest(name=bad):
                 self.assertTrue(self.call("screenshot", {"save_as": bad})["isError"])
         self.assertEqual(len(self.bridge.requests), before)
+
+    def test_screenshot_unicode_name(self):
+        out = self.call("screenshot", {"save_as": "商店-購買_1"})
+        self.assertFalse(out["isError"], out)
+        self.assertTrue(os.path.isfile(os.path.join(self.tmp, "artifacts", "商店-購買_1.png")))
+
+    def test_screenshot_scale_and_region_note(self):
+        out = self.call("screenshot", {"region": [10, 20, 30, 40], "scale": 3})
+        self.assertFalse(out["isError"], out)
+        sent = self.bridge.requests[-1]["params"]
+        self.assertEqual(sent["scale"], 3)
+        self.assertIn("add (10, 20)", out["content"][-1]["text"])
+        self.assertTrue(self.call("screenshot", {"scale": 9})["isError"])
+
+    def test_select_option_validation(self):
+        out = self.call("select_option", {"item": "好友"})
+        self.assertFalse(out["isError"], out)
+        self.assertEqual(self.bridge.requests[-1]["params"]["type"], "OptionButton")
+        self.assertTrue(self.call("select_option", {"text_match": "x"})["isError"])
+        ok = self.call("select_option", {"path": "/root/A", "item_index": 2})
+        self.assertEqual(self.bridge.requests[-1]["params"]["item_index"], 2)
+        self.assertFalse(ok["isError"])
 
     def test_screenshot_compare_flow(self):
         server = self.server()
@@ -315,6 +337,12 @@ FAKE_GODOT = textwrap.dedent('''
     if "--crash" in sys.argv:
         print("ERROR: boom", flush=True)
         sys.exit(3)
+    if "--noise" in sys.argv:
+        print("ALSA lib confmisc.c:855:(parse_card) cannot find card '0'", flush=True)
+        print('ERROR: Condition "status < 0" is true. Returning: ERR_CANT_OPEN', flush=True)
+        print("   at: init_output_device (drivers/alsa/audio_driver_alsa.cpp:97)", flush=True)
+        print("WARNING: All audio drivers failed, falling back to the dummy driver.", flush=True)
+        print("ERROR: real problem", flush=True)
     s = socket.socket()
     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     s.bind(("127.0.0.1", int(os.environ["GODOT_IDLE_MCP_PORT"])))
@@ -326,6 +354,14 @@ FAKE_GODOT = textwrap.dedent('''
         while b"\\n" not in data:
             data += c.recv(4096)
         req = json.loads(data.split(b"\\n")[0])
+        if req["method"] == "click":
+            print("ERROR: Object freed while a signal is being emitted from it.", flush=True)
+            print("   GDScript backtrace (most recent call first):", flush=True)
+            print("       [0] _build_stats (res://create.gd:282)", flush=True)
+            print("handle_crash: Program crashed with signal 11", flush=True)
+            print("[1] 7fcb90245330 (libc.so.6+45330)", flush=True)
+            c.close()
+            os._exit(134)
         ok = req["token"] == os.environ["GODOT_IDLE_MCP_TOKEN"]
         c.sendall((json.dumps({"ok": ok, "result": {"godot_version": "fake", "method": req["method"]},
                               "error": "Invalid token.", "errors_total": 0}) + "\\n").encode())
@@ -382,6 +418,24 @@ class LaunchTest(unittest.TestCase):
         out = self.call("launch_game", {"args": ["--crash"], "wait_ready_ms": 10000})
         self.assertTrue(out["isError"])
         self.assertIn("ERROR: boom", out["content"][0]["text"])
+
+    def test_audio_noise_is_not_a_startup_error(self):
+        out = self.call("launch_game", {"args": ["--noise"], "wait_ready_ms": 10000})
+        data = json.loads(out["content"][0]["text"])
+        self.assertEqual(data["startup_errors"], ["ERROR: real problem"])
+        self.assertIn("audio driver", data["startup_noise_skipped"])
+
+    def test_crash_during_a_call_is_reported(self):
+        self.assertFalse(self.call("launch_game", {"wait_ready_ms": 10000})["isError"])
+        out = self.call("click", {"text_match": "OK"})
+        self.assertTrue(out["isError"])
+        text = out["content"][0]["text"]
+        self.assertIn("no longer running", text)
+        self.assertIn("signal 11", text)
+        self.assertIn("create.gd:282", text)
+        self.assertNotIn("libc.so.6", text)
+        # later calls say the same instead of a bare connection error
+        self.assertIn("no longer running", self.call("ping")["content"][0]["text"])
 
     def test_launch_validation(self):
         for args in ({"args": "--x"}, {"args": ["a"] * 40}, {"resolution": "big"},

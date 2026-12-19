@@ -21,7 +21,7 @@ extends Node
 ## its content (stretch modes, Window.content_scale_factor) the bridge maps
 ## them to window pixels before injecting input.
 
-const BRIDGE_VERSION := "0.2.0"
+const BRIDGE_VERSION := "0.3.0"
 const MAX_REQUEST_BYTES := 65536
 const CONNECTION_DEADLINE_MS := 10000
 const MAX_LOG_ENTRIES := 200
@@ -215,6 +215,8 @@ func _dispatch(method: String, params: Dictionary) -> Dictionary:
 			return await _type_text(params)
 		"find_nodes":
 			return _find_nodes(params)
+		"select_option":
+			return await _select_option(params)
 		"click":
 			return await _click(params)
 		"wait_for":
@@ -353,6 +355,11 @@ func _screenshot(params: Dictionary) -> Dictionary:
 		if r.size.x <= 0 or r.size.y <= 0:
 			return _fail("region is outside the viewport (%dx%d)." % [view_i.x, view_i.y])
 		image = image.get_region(r)
+	var zoom := clampi(int(params.get("scale", 1)), 1, 4)
+	if zoom > 1:
+		# read small text: nearest-neighbour keeps pixel fonts crisp
+		image.resize(image.get_width() * zoom, image.get_height() * zoom, Image.INTERPOLATE_NEAREST)
+		scale *= float(zoom)
 	var max_width := int(params.get("max_width", 0))
 	if max_width > 0 and image.get_width() > max_width:
 		var h := maxi(1, int(round(float(image.get_height()) * max_width / image.get_width())))
@@ -727,17 +734,85 @@ func _describe(n: Node) -> Dictionary:
 		d["center"] = [roundi(r.get_center().x), roundi(r.get_center().y)]
 		if not c.tooltip_text.is_empty():
 			d["tooltip"] = c.tooltip_text.substr(0, 200)
+		var clip := _clip_rect(c)
+		if clip.size.x > 0 and not clip.encloses(r.grow(-0.5)):
+			# scrolled out of its list, or cut by a parent with clip_contents
+			d["clipped"] = "hidden" if not clip.intersects(r) else "partly"
 		if c.has_focus():
 			d["focused"] = true
 	elif n is Node2D:
 		var p := _node2d_pos(n as Node2D)
 		d["center"] = [roundi(p.x), roundi(p.y)]
+	if n is TextureButton or n is TextureRect:
+		var tex: Texture2D = (n as TextureButton).texture_normal if n is TextureButton else (n as TextureRect).texture
+		if tex is AtlasTexture and (tex as AtlasTexture).atlas != null:
+			tex = (tex as AtlasTexture).atlas
+		if tex != null and not tex.resource_path.is_empty():
+			d["texture"] = tex.resource_path.get_file()
 	if n is BaseButton:
 		d["disabled"] = (n as BaseButton).disabled
 		if (n as BaseButton).toggle_mode:
 			d["pressed"] = (n as BaseButton).button_pressed
 	d["visible"] = _visible(n)
 	return d
+
+
+## Hotspots: things the player sees and clicks that are not Controls (a tab
+## row drawn in _draw(), NPCs and objects in the world). The game lists them
+## in mcp_get_hotspots() on its mcp_debug node as
+## [{text, rect: [x, y, w, h] in viewport pixels, id?, kind?}]; find_nodes,
+## click and wait_for then treat them like nodes (type "Hotspot", path
+## "hotspot:<id>").
+func _hotspots() -> Array:
+	var debug := _debug_node()
+	if debug == null or not debug.has_method("mcp_get_hotspots"):
+		return []
+	var raw: Variant = debug.call("mcp_get_hotspots")
+	var out: Array = []
+	if not (raw is Array):
+		return out
+	for i in (raw as Array).size():
+		var h: Variant = raw[i]
+		if not (h is Dictionary) or not (h.get("rect") is Array) or (h["rect"] as Array).size() != 4:
+			continue
+		var r: Array = h["rect"]
+		var rect := Rect2(float(r[0]), float(r[1]), float(r[2]), float(r[3]))
+		var id := str(h.get("id", i))
+		var d := {"path": "hotspot:" + id, "name": id, "type": "Hotspot", "text": str(h.get("text", "")).substr(0, 200),
+			"rect": _rect_list(rect), "center": [roundi(rect.get_center().x), roundi(rect.get_center().y)], "visible": true}
+		if h.has("kind"):
+			d["kind"] = str(h["kind"])
+		out.append(d)
+	return out
+
+
+func _hotspot_matches(h: Dictionary, params: Dictionary) -> bool:
+	if not str(params.get("root", "")).is_empty() or not str(params.get("group", "")).is_empty():
+		return false
+	var want_type := str(params.get("type", ""))
+	if not want_type.is_empty() and want_type != "Hotspot":
+		return false
+	var want_text := str(params.get("text_match", ""))
+	if not want_text.is_empty():
+		var shown := str(h.get("text", ""))
+		if bool(params.get("exact", false)):
+			if shown != want_text:
+				return false
+		elif shown.findn(want_text) < 0:
+			return false
+	var want_name := str(params.get("name", ""))
+	if not want_name.is_empty() and not str(h["name"]).matchn(want_name):
+		return false
+	return not (want_text.is_empty() and want_name.is_empty() and want_type.is_empty())
+
+
+func _hotspot_by(params: Dictionary) -> Dictionary:
+	var path := str(params.get("path", ""))
+	var hits: Array = []
+	for h in _hotspots():
+		if (path.begins_with("hotspot:") and h["path"] == path) or (path.is_empty() and _hotspot_matches(h, params)):
+			hits.append(h)
+	return {"hits": hits}
 
 
 func _find_nodes(params: Dictionary) -> Dictionary:
@@ -750,13 +825,26 @@ func _find_nodes(params: Dictionary) -> Dictionary:
 	var out: Array = []
 	for n in found.slice(0, limit):
 		out.append(_describe(n))
-	return _ok({"nodes": out, "count": out.size(), "truncated": found.size() > limit})
+	var more := found.size() > limit
+	for h in _hotspots():
+		if _hotspot_matches(h, params) or (bool(params.get("interactive_only", false)) and str(params.get("root", "")).is_empty() \
+				and str(params.get("text_match", "")).is_empty() and str(params.get("name", "")).is_empty() and str(params.get("type", "")).is_empty()):
+			if out.size() >= limit:
+				more = true
+				break
+			out.append(h)
+	return _ok({"nodes": out, "count": out.size(), "truncated": more})
 
 
 ## One node from path, or the index-th match of the search params.
 func _pick(params: Dictionary, need_control: bool) -> Dictionary:
 	var node: Node = null
 	var path := str(params.get("path", ""))
+	if path.begins_with("hotspot:"):
+		var hs: Array = _hotspot_by(params)["hits"]
+		if hs.is_empty():
+			return {"error": "Hotspot not found: '%s'. Use find_nodes." % path}
+		return {"hotspot": hs[0]}
 	if not path.is_empty():
 		node = _resolve(path)
 		if node == null:
@@ -768,14 +856,44 @@ func _pick(params: Dictionary, need_control: bool) -> Dictionary:
 		var found: Array = []
 		_collect(root, params, found, MAX_FOUND)
 		var index := int(params.get("index", 0))
+		if not params.has("index") and found.size() > 1 and not str(params.get("text_match", "")).is_empty():
+			found = _rank(found, str(params["text_match"]))
+		if not need_control:
+			for h in _hotspot_by(params)["hits"]:
+				found.append(h)
 		if found.is_empty():
 			return {"error": "No node matches %s. Try find_nodes with a looser query." % JSON.stringify(_query_of(params))}
 		if index < 0 or index >= found.size():
 			return {"error": "index %d out of range: %d nodes match." % [index, found.size()]}
+		if found[index] is Dictionary:
+			return {"hotspot": found[index]}
 		node = found[index]
 	if need_control and not (node is Control):
 		return {"error": "'%s' is a %s, not a Control." % [node.get_path(), node.get_class()]}
 	return {"node": node}
+
+
+## Several nodes match a text: the one a player means is the control whose
+## whole text is that word, that can be clicked, and that is enabled — not a
+## label or a description that merely contains it. Stable otherwise.
+func _rank(found: Array, want: String) -> Array:
+	var scored: Array = []
+	for i in found.size():
+		var n: Node = found[i]
+		var score := 0
+		var t: Variant = _node_text(n)
+		if t != null and (str(t) == want or str(t).strip_edges() == want):
+			score += 4
+		if n is BaseButton or n is LineEdit or n is TextEdit or n is OptionButton:
+			score += 2
+			if not (n is BaseButton and (n as BaseButton).disabled):
+				score += 1
+		scored.append([score, i, n])
+	scored.sort_custom(func(a: Array, b: Array) -> bool: return a[0] > b[0] or (a[0] == b[0] and a[1] < b[1]))
+	var out: Array = []
+	for e in scored:
+		out.append(e[2])
+	return out
 
 
 func _query_of(params: Dictionary) -> Dictionary:
@@ -786,6 +904,47 @@ func _query_of(params: Dictionary) -> Dictionary:
 	return q
 
 
+## Pick an OptionButton entry by its text or index (its popup is a separate
+## window that synthetic pointer events don't reach reliably).
+func _select_option(params: Dictionary) -> Dictionary:
+	var q := params.duplicate()
+	if not q.has("path") and not q.has("type"):
+		q["type"] = "OptionButton"
+	var picked := _pick(q, true)
+	if picked.has("error"):
+		return _fail(str(picked["error"]))
+	if not (picked.get("node") is OptionButton):
+		return _fail("'%s' is not an OptionButton." % picked["node"].get_path())
+	var ob := picked["node"] as OptionButton
+	if ob.disabled or not ob.is_visible_in_tree():
+		return _fail("'%s' is disabled or hidden." % ob.get_path())
+	var items: Array = []
+	for i in ob.item_count:
+		items.append(ob.get_item_text(i))
+	var idx := -1
+	if params.has("item_index"):
+		idx = int(params["item_index"])
+	else:
+		var want := str(params.get("item", ""))
+		for i in items.size():
+			if items[i] == want:
+				idx = i
+				break
+		if idx < 0 and not bool(params.get("exact", false)):
+			for i in items.size():
+				if str(items[i]).findn(want) >= 0:
+					idx = i
+					break
+	if idx < 0 or idx >= items.size():
+		return _fail("No entry %s in %s. Entries: %s" % [params.get("item", params.get("item_index")), ob.get_path(), items])
+	if ob.is_item_disabled(idx):
+		return _fail("Entry '%s' is disabled." % items[idx])
+	ob.select(idx)
+	ob.item_selected.emit(idx)
+	await get_tree().process_frame
+	return _ok({"selected": items[idx], "index": idx, "items": items})
+
+
 ## Click a node by path or by what it shows (text_match), the way a player
 ## would: a real pointer click at its centre. Fails clearly when the node is
 ## hidden, disabled, off screen, or covered by another control.
@@ -793,6 +952,15 @@ func _click(params: Dictionary) -> Dictionary:
 	var picked := _pick(params, false)
 	if picked.has("error"):
 		return _fail(str(picked["error"]))
+	if picked.has("hotspot"):
+		var h: Dictionary = picked["hotspot"]
+		var at := Vector2(float(h["center"][0]), float(h["center"][1]))
+		if not get_viewport().get_visible_rect().has_point(at):
+			return _fail("hotspot '%s' centre %s is outside the viewport." % [h["path"], at])
+		var hres: Dictionary = await _tap(at, params)
+		if hres.get("ok", false):
+			hres["result"]["target"] = h
+		return hres
 	var node: Node = picked["node"]
 	var center := Vector2.ZERO
 	if node is Control:
@@ -802,6 +970,9 @@ func _click(params: Dictionary) -> Dictionary:
 		if c is BaseButton and (c as BaseButton).disabled:
 			return _fail("'%s' is disabled." % c.get_path())
 		center = _screen_rect(c).get_center()
+		var clip := _clip_rect(c)
+		if clip.size.x > 0 and not clip.has_point(center):
+			return _fail("'%s' is scrolled out of view (or cut off) by %s; scroll its list first." % [c.get_path(), _rect_list(clip)])
 	elif node is Node2D:
 		center = _node2d_pos(node as Node2D)
 	else:
@@ -920,6 +1091,10 @@ func _probe(params: Dictionary, log_from: int, initial: Variant, first: bool) ->
 	var query := params.duplicate()
 	query["visible_only"] = state_want != "exists"
 	var node: Node = null
+	if str(params.get("path", "")).begins_with("hotspot:"):
+		var hp: Array = _hotspot_by(params)["hits"]
+		var hwhere: Variant = hp[0]["path"] if not hp.is_empty() else null
+		return {"met": hp.is_empty() if state_want == "gone" else not hp.is_empty(), "value": hwhere}
 	if params.has("path"):
 		node = _resolve(str(params["path"]))
 		if node != null and query["visible_only"] and not _visible(node):
@@ -930,6 +1105,10 @@ func _probe(params: Dictionary, log_from: int, initial: Variant, first: bool) ->
 		if root != null:
 			_collect(root, query, found, 1)
 		node = found[0] if not found.is_empty() else null
+		if node == null and state_want != "enabled":
+			var hs: Array = _hotspot_by(params)["hits"]
+			if not hs.is_empty():
+				return {"met": state_want != "gone", "value": hs[0]["path"]}
 	else:
 		return {"error": "wait_for needs a condition: path/text_match/name/type/group, property, scene, state_key, log_contains, frames or ms."}
 	var where: Variant = str(node.get_path()) if node else null
@@ -1025,6 +1204,24 @@ func _rect_list(r: Rect2) -> Array:
 
 
 ## Inside a scroll container or a clipping parent: off-screen there is normal.
+## The area left visible by every clipping ancestor (scroll lists, panels
+## with clip_contents) intersected, or an empty rect when nothing clips the
+## control. Fully clipped away: a zero-size rect at the first overlap point.
+func _clip_rect(c: Control) -> Rect2:
+	var up := c.get_parent()
+	var clip := Rect2()
+	var any := false
+	while up:
+		if up is Control and (up is ScrollContainer or (up as Control).clip_contents):
+			var r := _screen_rect(up as Control)
+			clip = r if not any else clip.intersection(r)
+			any = true
+		up = up.get_parent()
+	if any and clip.size.x <= 0:
+		clip.size = Vector2(0.001, 0.001)  # nothing visible, but still "clipped"
+	return clip
+
+
 func _clipped_away(c: Control) -> bool:
 	var up := c.get_parent()
 	while up:
@@ -1042,9 +1239,15 @@ func _text_cut(c: Control) -> Dictionary:
 		var font := l.get_theme_font("font")
 		if font == null:
 			return {}
-		var need := font.get_string_size(l.text, HORIZONTAL_ALIGNMENT_LEFT, -1, l.get_theme_font_size("font_size")).x
+		var need := 0.0
+		for line in l.text.split("\n"):
+			need = maxf(need, font.get_string_size(line, HORIZONTAL_ALIGNMENT_LEFT, -1, l.get_theme_font_size("font_size")).x)
 		if need > l.size.x + 1 and (l.clip_text or l.text_overrun_behavior != TextServer.OVERRUN_NO_TRIMMING):
 			return {"kind": "text_cut", "text": l.text.substr(0, 120), "needs_px": roundi(need), "has_px": roundi(l.size.x)}
+		if need > l.size.x + 1:
+			return _overflow(l, l.text, need, l.horizontal_alignment)
+		if l.autowrap_mode == TextServer.AUTOWRAP_OFF:
+			return _cut_by_parent(l, l.text, need, l.horizontal_alignment)
 	elif c is Button and not (c as Button).text.is_empty():
 		var b := c as Button
 		if b.autowrap_mode != TextServer.AUTOWRAP_OFF:
@@ -1056,7 +1259,54 @@ func _text_cut(c: Control) -> Dictionary:
 		var icon_w := b.icon.get_width() if b.icon and not b.expand_icon else 0
 		if need + icon_w > b.size.x - 2 and (b.clip_text or b.text_overrun_behavior != TextServer.OVERRUN_NO_TRIMMING):
 			return {"kind": "text_cut", "text": b.text.substr(0, 120), "needs_px": roundi(need + icon_w), "has_px": roundi(b.size.x)}
+		if need + icon_w > b.size.x + 1:
+			return _overflow(b, b.text, need + icon_w, b.alignment)
 	return {}
+
+
+## Text that fits its own box, but the box runs past a clipping parent (a
+## list or panel with clip_contents) and the words reach the hidden part.
+func _cut_by_parent(c: Control, text: String, need: float, align: int) -> Dictionary:
+	var clip := _clip_rect(c)
+	if clip.size.x <= 0:
+		return {}
+	var r := _screen_rect(c)
+	var ink := Rect2(r.position, Vector2(need, r.size.y))
+	if align == HORIZONTAL_ALIGNMENT_CENTER:
+		ink.position.x = r.get_center().x - need / 2.0
+	elif align == HORIZONTAL_ALIGNMENT_RIGHT:
+		ink.position.x = r.end.x - need
+	if not clip.intersects(ink) or (ink.position.x >= clip.position.x - 0.5 and ink.end.x <= clip.end.x + 0.5):
+		return {}
+	return {"kind": "text_clipped", "text": text.substr(0, 120), "needs_px": roundi(need),
+		"visible_px": roundi(maxf(0.0, minf(ink.end.x, clip.end.x) - maxf(ink.position.x, clip.position.x))),
+		"ink_rect": _rect_list(ink), "clip_rect": _rect_list(clip)}
+
+
+## Text wider than its own box with nothing trimming it: it is drawn past the
+## box. Worth knowing when that runs into a clipping parent (a scroll list cuts
+## it off), off the screen, or just over its neighbours.
+func _overflow(c: Control, text: String, need: float, align: int) -> Dictionary:
+	var r := _screen_rect(c)
+	var ink := Rect2(r.position, Vector2(need, r.size.y))
+	if align == HORIZONTAL_ALIGNMENT_CENTER:
+		ink.position.x = r.get_center().x - need / 2.0
+	elif align == HORIZONTAL_ALIGNMENT_RIGHT:
+		ink.position.x = r.end.x - need
+	var out := {"kind": "text_overflow", "text": text.substr(0, 120), "needs_px": roundi(need), "has_px": roundi(r.size.x),
+		"ink_rect": _rect_list(ink)}
+	var up := c.get_parent()
+	while up:
+		if up is Control and ((up as Control).clip_contents or up is ScrollContainer):
+			var clip := _screen_rect(up as Control)
+			if not clip.grow(0.5).encloses(ink):
+				out["cut_by"] = str(up.get_path())
+				out["visible_px"] = roundi(maxf(0.0, minf(ink.end.x, clip.end.x) - maxf(ink.position.x, clip.position.x)))
+			break
+		up = up.get_parent()
+	if not get_viewport().get_visible_rect().grow(0.5).encloses(ink):
+		out["past_viewport"] = true
+	return out
 
 
 # ------------------------------------------------------------ scene / nodes

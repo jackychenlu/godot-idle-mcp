@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.3.0 — 2026-12-19
+
+Fixes and tools from a full play-test of a real online RPG client (all town
+windows, crafting, party with two clients, phone portrait layout).
+
+- A game that crashes during or between calls is reported as such: exit
+  code, signal, and the script error with its GDScript backtrace (C++ frames
+  left out), instead of "could not connect".
+- launch_game no longer lists audio-driver noise (no sound card on CI or
+  under xvfb) as startup errors; it says how many lines it skipped.
+- select_option (27th tool): pick a dropdown entry by text or index.
+- Hotspots: the game's mcp_debug node may list custom-drawn clickables
+  (`mcp_get_hotspots()`: tab rows drawn in _draw, NPCs in the world);
+  find_nodes, click and wait_for handle them like nodes (`hotspot:<id>`).
+- click/type_text by text prefer the control whose whole text is the word,
+  that can be clicked and is enabled, over a label or a disabled twin that
+  merely contains it; clicking a node scrolled out of its list fails clearly.
+- find_nodes marks nodes cut off by a scroll list (`clipped`) and names the
+  texture of picture buttons.
+- ui_audit: `text_overflow` (words wider than their own box, drawn past it)
+  and `text_clipped` (words cut by a clipping parent such as a list); counts
+  every line of multi-line labels.
+- screenshot: `scale` 1-4 to zoom into small text; with a region the reply
+  says which offset turns image x/y back into tap coordinates.
+- save_as / baseline names may use letters in any script (中文檔名).
+
 ## 0.2.0 — 2026-12-19
 
 Play-testing tools, checked in a real Godot 4.7.1 (fixture project and a

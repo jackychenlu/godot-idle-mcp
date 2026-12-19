@@ -61,3 +61,19 @@ func mcp_command(name: String, args: Dictionary) -> Variant:
 			await get_tree().process_frame
 			return {"ok": true}
 	return {"error": "unknown command '%s'" % name}
+
+
+## Optional: clickables that are not Controls, so the agent can find and click
+## them by their words. Rects are in viewport pixels. Typical cases: a tab row
+## drawn in _draw(), NPCs or objects in the world (convert with the canvas
+## transform).
+func mcp_get_hotspots() -> Array:
+	var out: Array = []
+	# for t in Hud.tabs:  # [{key, rect: Rect2}] drawn by the HUD
+	# 	var r: Rect2 = t.rect
+	# 	out.append({"id": "tab_" + t.key, "kind": "tab", "text": t.label, "rect": [r.position.x, r.position.y, r.size.x, r.size.y]})
+	# var xf := get_viewport().get_canvas_transform()
+	# for npc in Town.npcs:
+	# 	var p: Vector2 = xf * npc.position
+	# 	out.append({"id": "npc_" + npc.id, "kind": "npc", "text": npc.name, "rect": [p.x - 30, p.y - 80, 60, 80]})
+	return out
