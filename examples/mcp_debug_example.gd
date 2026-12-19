@@ -12,7 +12,7 @@ func _ready() -> void:
 	add_to_group("mcp_debug")
 
 
-## Called by the idle_state tool. Return plain data only.
+## Called by the game_state / idle_state tools (and wait_for state_key). Return plain data only.
 func mcp_get_state() -> Dictionary:
 	return {
 		"save_version": 3,

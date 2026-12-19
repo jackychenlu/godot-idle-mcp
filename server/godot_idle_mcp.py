@@ -1,45 +1,84 @@
 #!/usr/bin/env python3
-"""godot-idle-mcp: a minimal MCP server for debugging Godot idle games.
+"""godot-idle-mcp: an MCP server that lets an AI agent play-test a Godot game.
 
 Zero third-party dependencies (Python 3.9+ standard library only).
 
 The server speaks MCP over stdio (newline-delimited JSON-RPC) and forwards
 tool calls to a small GDScript bridge running inside a *debug* build of the
 game over a localhost-only TCP connection authenticated with a shared token.
+It can also start and stop the game itself (launch_game), keep its console
+output, save screenshots and compare them with baselines.
 
 Environment variables:
-    GODOT_IDLE_MCP_TOKEN  Shared secret. Required; must match the token the
-                          game bridge was started with.
-    GODOT_IDLE_MCP_HOST   Bridge host. Default 127.0.0.1 (keep it local).
-    GODOT_IDLE_MCP_PORT   Bridge port. Default 6510.
+    GODOT_IDLE_MCP_TOKEN      Shared secret for a game you start yourself. When
+                              the server launches the game (launch_game) and
+                              this is unset, it makes a random one.
+    GODOT_IDLE_MCP_HOST       Bridge host. Default 127.0.0.1 (keep it local).
+    GODOT_IDLE_MCP_PORT       Bridge port of the "default" instance. Default 6510.
+    GODOT_IDLE_MCP_INSTANCES  Extra games you start yourself: "leader=6511,member=6512".
+    GODOT_IDLE_MCP_ARTIFACTS  Folder for saved screenshots / diffs.
+                              Default ./godot-mcp-artifacts
+    GODOT_BIN                 Godot executable for launch_game. Default "godot".
+    GODOT_PROJECT             Project folder (with project.godot) for launch_game.
+    GODOT_IDLE_MCP_GODOT_ARGS Extra Godot arguments for launch_game, e.g.
+                              "--rendering-driver opengl3".
+    GODOT_IDLE_MCP_WRAPPER    Command put in front of Godot, e.g.
+                              "xvfb-run -a -s '-screen 0 1280x800x24'" on a
+                              machine without a display.
 
 Original implementation; not affiliated with any commercial Godot MCP tool.
 """
 
 from __future__ import annotations
 
+import atexit
+import base64
+import collections
 import json
 import os
+import re
+import secrets
+import shlex
+import signal
 import socket
+import struct
+import subprocess
 import sys
+import tempfile
+import threading
+import time
+import zlib
 from typing import Any, Callable, Optional
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 SUPPORTED_PROTOCOL_VERSIONS = {"2024-11-05", "2025-03-26", "2025-06-18"}
 
-MAX_RESPONSE_BYTES = 16 * 1024 * 1024  # screenshots are the big payloads
+MAX_RESPONSE_BYTES = 32 * 1024 * 1024  # screenshots are the big payloads
 MAX_COORD = 10000
 MAX_SWIPE_MS = 5000
+MAX_HOLD_MS = 10000
+MAX_WAIT_MS = 120000
 MAX_OFFLINE_SECONDS = 7 * 24 * 3600  # one week
 MIN_TIME_SCALE = 0.05
 MAX_TIME_SCALE = 20.0
+MAX_TEXT = 2000
+MAX_LAUNCH_ARGS = 32
+OUTPUT_LINES = 5000
 
 ALLOWED_KEYS = {
-    "enter", "escape", "space", "tab", "backspace", "delete",
-    "up", "down", "left", "right", "home", "end",
-    "pageup", "pagedown",
-}
+    "enter", "escape", "space", "tab", "backspace", "delete", "insert",
+    "up", "down", "left", "right", "home", "end", "pageup", "pagedown",
+    "shift", "ctrl", "alt", "meta",
+} | {f"f{i}" for i in range(1, 13)}
+MODIFIERS = {"shift", "ctrl", "alt", "meta"}
+LOG_LEVELS = {"error", "warning", "script", "shader", "print", "stderr"}
+WAIT_STATES = {"exists", "visible", "gone", "enabled"}
+
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
+INSTANCE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+COMMAND_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+RESOLUTION_RE = re.compile(r"^\d{2,5}x\d{2,5}$")
 
 
 class ToolError(Exception):
@@ -58,6 +97,7 @@ class BridgeClient:
         self.port = port
         self.token = token
         self.timeout = timeout
+        self.last_errors_total: Optional[int] = None
 
     @classmethod
     def from_env(cls) -> "BridgeClient":
@@ -67,39 +107,40 @@ class BridgeClient:
             token=os.environ.get("GODOT_IDLE_MCP_TOKEN", ""),
         )
 
-    def call(self, method: str, params: dict[str, Any]) -> Any:
+    def call(self, method: str, params: dict[str, Any], timeout: Optional[float] = None) -> Any:
         if not self.token:
             raise ToolError(
                 "GODOT_IDLE_MCP_TOKEN is not set for the MCP server. "
                 "Set the same token in the MCP client config (env) and in the "
-                "game's environment / project settings, then restart both."
-            )
+                "game's environment / project settings, then restart both. "
+                "Or let the server start the game with launch_game.")
+        wait = self.timeout if timeout is None else timeout
         request = json.dumps(
             {"token": self.token, "method": method, "params": params}
         ).encode("utf-8") + b"\n"
         try:
-            with socket.create_connection((self.host, self.port), timeout=self.timeout) as sock:
-                sock.settimeout(self.timeout)
+            with socket.create_connection((self.host, self.port), timeout=wait) as sock:
+                sock.settimeout(wait)
                 sock.sendall(request)
                 buf = bytearray()
                 while b"\n" not in buf:
-                    chunk = sock.recv(65536)
+                    chunk = sock.recv(262144)
                     if not chunk:
                         break
                     buf.extend(chunk)
                     if len(buf) > MAX_RESPONSE_BYTES:
-                        raise ToolError("Bridge response exceeded the 16 MiB safety limit.")
+                        raise ToolError("Bridge response exceeded the 32 MiB safety limit.")
         except ConnectionRefusedError:
             raise ToolError(
                 f"Could not connect to the Godot bridge at {self.host}:{self.port}. "
                 "Is the game running in a debug build with the godot_idle_mcp "
-                "autoload enabled and GODOT_IDLE_MCP_TOKEN set?"
-            ) from None
+                "autoload enabled and GODOT_IDLE_MCP_TOKEN set? (launch_game can "
+                "start it for you.)") from None
         except socket.timeout:
             raise ToolError(
-                f"Timed out waiting for the Godot bridge at {self.host}:{self.port}. "
-                "The game may be paused, frozen, or busy; check the Godot window."
-            ) from None
+                f"Timed out after {wait:.0f}s waiting for the Godot bridge at "
+                f"{self.host}:{self.port}. The game may be frozen or busy; check "
+                "game_output / engine_log.") from None
         except OSError as exc:
             raise ToolError(f"Bridge connection failed: {exc}") from None
 
@@ -110,17 +151,211 @@ class BridgeClient:
             response = json.loads(line.decode("utf-8"))
         except (ValueError, UnicodeDecodeError):
             raise ToolError("Bridge returned a non-JSON response.") from None
+        errors_total = response.get("errors_total")
+        if isinstance(errors_total, int) and not isinstance(errors_total, bool):
+            self.last_errors_total = errors_total
         if not response.get("ok", False):
             raise ToolError(str(response.get("error", "Unknown bridge error.")))
         return response.get("result")
 
 
 # --------------------------------------------------------------------------
+# PNG (stdlib only): enough for Godot's RGB8 / RGBA8 screenshots
+# --------------------------------------------------------------------------
+
+def png_decode(data: bytes) -> tuple[int, int, bytearray]:
+    """Decode an 8-bit grey/RGB/RGBA, non-interlaced PNG into RGBA bytes."""
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        raise ToolError("Not a PNG file.")
+    pos = 8
+    width = height = 0
+    bit_depth = color_type = interlace = -1
+    idat = bytearray()
+    while pos + 8 <= len(data):
+        length, kind = struct.unpack(">I4s", data[pos:pos + 8])
+        body = data[pos + 8:pos + 8 + length]
+        pos += 12 + length
+        if kind == b"IHDR":
+            width, height, bit_depth, color_type, _, _, interlace = struct.unpack(">IIBBBBB", body)
+        elif kind == b"IDAT":
+            idat.extend(body)
+        elif kind == b"IEND":
+            break
+    channels = {0: 1, 2: 3, 4: 2, 6: 4}.get(color_type)
+    if bit_depth != 8 or channels is None or interlace != 0:
+        raise ToolError(
+            f"Unsupported PNG (bit depth {bit_depth}, color type {color_type}, "
+            f"interlace {interlace}); expected 8-bit RGB/RGBA as Godot saves them.")
+    if width * height > 40_000_000:
+        raise ToolError("PNG too large to compare.")
+    try:
+        raw = zlib.decompress(bytes(idat))
+    except zlib.error:
+        raise ToolError("Corrupt PNG data.") from None
+    stride = width * channels
+    if len(raw) < height * (stride + 1):
+        raise ToolError("Truncated PNG data.")
+    out = bytearray(width * height * 4)
+    prev = bytearray(stride)
+    i = 0
+    for y in range(height):
+        ftype = raw[i]
+        line = bytearray(raw[i + 1:i + 1 + stride])
+        i += 1 + stride
+        if ftype == 1:
+            for x in range(channels, stride):
+                line[x] = (line[x] + line[x - channels]) & 255
+        elif ftype == 2:
+            for x in range(stride):
+                line[x] = (line[x] + prev[x]) & 255
+        elif ftype == 3:
+            for x in range(stride):
+                left = line[x - channels] if x >= channels else 0
+                line[x] = (line[x] + ((left + prev[x]) >> 1)) & 255
+        elif ftype == 4:
+            for x in range(stride):
+                a = line[x - channels] if x >= channels else 0
+                b = prev[x]
+                c = prev[x - channels] if x >= channels else 0
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                pred = a if pa <= pb and pa <= pc else (b if pb <= pc else c)
+                line[x] = (line[x] + pred) & 255
+        elif ftype != 0:
+            raise ToolError(f"Corrupt PNG (filter {ftype}).")
+        prev = line
+        o = y * width * 4
+        if channels == 4:
+            out[o:o + width * 4] = line
+        elif channels == 3:
+            for x in range(width):
+                out[o + x * 4:o + x * 4 + 3] = line[x * 3:x * 3 + 3]
+                out[o + x * 4 + 3] = 255
+        else:
+            for x in range(width):
+                g = line[x * channels]
+                a = line[x * channels + 1] if channels == 2 else 255
+                out[o + x * 4:o + x * 4 + 4] = bytes((g, g, g, a))
+    return width, height, out
+
+
+def png_encode(width: int, height: int, rgba: bytes) -> bytes:
+    rows = bytearray()
+    stride = width * 4
+    for y in range(height):
+        rows.append(0)
+        rows.extend(rgba[y * stride:(y + 1) * stride])
+
+    def chunk(kind: bytes, body: bytes) -> bytes:
+        return (struct.pack(">I", len(body)) + kind + body
+                + struct.pack(">I", zlib.crc32(kind + body) & 0xFFFFFFFF))
+
+    return (b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(bytes(rows), 6))
+            + chunk(b"IEND", b""))
+
+
+def compare_images(a: bytes, b: bytes, threshold: int) -> dict[str, Any]:
+    """Pixel diff of two PNGs. A pixel differs when any channel moves more
+    than threshold (0-255). Returns counts, ratio, bounding box and a diff
+    image (differences in red over a dimmed grey copy of a)."""
+    wa, ha, pa = png_decode(a)
+    wb, hb, pb = png_decode(b)
+    if (wa, ha) != (wb, hb):
+        return {"same_size": False, "size_a": [wa, ha], "size_b": [wb, hb]}
+    diff = bytearray(wa * ha * 4)
+    changed = 0
+    min_x, min_y, max_x, max_y = wa, ha, -1, -1
+    for y in range(ha):
+        row = y * wa * 4
+        for x in range(wa):
+            o = row + x * 4
+            if (abs(pa[o] - pb[o]) > threshold or abs(pa[o + 1] - pb[o + 1]) > threshold
+                    or abs(pa[o + 2] - pb[o + 2]) > threshold
+                    or abs(pa[o + 3] - pb[o + 3]) > threshold):
+                changed += 1
+                diff[o:o + 4] = b"\xff\x20\x20\xff"
+                min_x = min(min_x, x)
+                max_x = max(max_x, x)
+                min_y = min(min_y, y)
+                max_y = max(max_y, y)
+            else:
+                g = (pa[o] + pa[o + 1] + pa[o + 2]) // 9
+                diff[o:o + 4] = bytes((g, g, g, 255))
+    total = wa * ha
+    return {
+        "same_size": True,
+        "size": [wa, ha],
+        "changed_pixels": changed,
+        "changed_ratio": round(changed / total, 6) if total else 0.0,
+        "changed_box": [min_x, min_y, max_x - min_x + 1, max_y - min_y + 1] if changed else None,
+        "diff_png": png_encode(wa, ha, bytes(diff)) if changed else None,
+    }
+
+
+# --------------------------------------------------------------------------
+# Game processes started by launch_game
+# --------------------------------------------------------------------------
+
+class GameProcess:
+    def __init__(self, proc: subprocess.Popen, port: int, token: str, command: list[str]):
+        self.proc = proc
+        self.port = port
+        self.token = token
+        self.command = command
+        self.lines: collections.deque = collections.deque(maxlen=OUTPUT_LINES)
+        self.next_line = 1
+        self.lock = threading.Lock()
+        self.reader = threading.Thread(target=self._read, daemon=True)
+        self.reader.start()
+
+    def _read(self) -> None:
+        assert self.proc.stdout is not None
+        for raw in self.proc.stdout:
+            text = raw.decode("utf-8", "replace").rstrip("\r\n")
+            with self.lock:
+                self.lines.append((self.next_line, text))
+                self.next_line += 1
+
+    def running(self) -> bool:
+        return self.proc.poll() is None
+
+    def output(self, since: int = 0, contains: str = "", limit: int = 100) -> dict[str, Any]:
+        with self.lock:
+            rows = [(n, t) for n, t in self.lines
+                    if n > since and (not contains or contains.lower() in t.lower())]
+            last = self.next_line - 1
+        rows = rows[-limit:]
+        return {"lines": [{"n": n, "text": t[:MAX_TEXT]} for n, t in rows], "last_line": last,
+                "running": self.running(), "exit_code": self.proc.poll()}
+
+    def stop(self) -> Optional[int]:
+        if self.running():
+            try:
+                os.killpg(self.proc.pid, signal.SIGTERM)
+            except (OSError, AttributeError):
+                self.proc.terminate()
+            try:
+                self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(self.proc.pid, signal.SIGKILL)
+                except (OSError, AttributeError):
+                    self.proc.kill()
+                self.proc.wait(timeout=5)
+        self.reader.join(timeout=2)
+        if self.proc.stdout is not None and not self.reader.is_alive():
+            self.proc.stdout.close()
+        return self.proc.poll()
+
+
+# --------------------------------------------------------------------------
 # Parameter validation (server-side, before anything reaches the game)
 # --------------------------------------------------------------------------
 
-def _num(params: dict, name: str, lo: float, hi: float) -> float:
-    value = params.get(name)
+def _num(params: dict, name: str, lo: float, hi: float, default: Optional[float] = None) -> float:
+    value = params.get(name, default)
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ToolError(f"Parameter '{name}' must be a number between {lo} and {hi}.")
     if not (lo <= float(value) <= hi):
@@ -137,36 +372,179 @@ def _int(params: dict, name: str, lo: int, hi: int, default: Optional[int] = Non
     return value
 
 
+def _bool(params: dict, name: str, default: bool = False) -> bool:
+    value = params.get(name, default)
+    if not isinstance(value, bool):
+        raise ToolError(f"Parameter '{name}' must be true or false.")
+    return value
+
+
+def _str(params: dict, name: str, max_len: int = 512, required: bool = False) -> Optional[str]:
+    value = params.get(name)
+    if value is None:
+        if required:
+            raise ToolError(f"Parameter '{name}' is required.")
+        return None
+    if not isinstance(value, str) or (required and not value) or len(value) > max_len:
+        raise ToolError(f"Parameter '{name}' must be a string of at most {max_len} characters.")
+    return value
+
+
+def _name(params: dict, key: str, required: bool = False) -> Optional[str]:
+    value = _str(params, key, 100, required)
+    if value is None:
+        return None
+    if value.lower().endswith(".png"):
+        value = value[:-4]
+    if not NAME_RE.match(value) or ".." in value:
+        raise ToolError(
+            f"Parameter '{key}' must be a plain file name (letters, digits, '.', '_', '-'); "
+            "files live in the artifacts folder.")
+    return value
+
+
+def _region(params: dict) -> Optional[list[int]]:
+    region = params.get("region")
+    if region is None:
+        return None
+    if (not isinstance(region, list) or len(region) != 4
+            or not all(isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= MAX_COORD for v in region)
+            or region[2] < 1 or region[3] < 1):
+        raise ToolError("Parameter 'region' must be [x, y, width, height] in viewport pixels.")
+    return region
+
+
+def _query(params: dict, p: dict) -> None:
+    """Node query shared by find_nodes, click, type_text and wait_for."""
+    for key, limit in (("path", 512), ("text_match", 200), ("name", 128),
+                       ("type", 64), ("group", 64), ("root", 512)):
+        value = _str(params, key, limit)
+        if value:
+            p[key] = value
+    for key in ("exact", "visible_only", "interactive_only"):
+        if key in params:
+            p[key] = _bool(params, key)
+    if "index" in params:
+        p["index"] = _int(params, "index", 0, 199)
+
+
+def _has_query(p: dict) -> bool:
+    return any(k in p for k in ("path", "text_match", "name", "type", "group"))
+
+
+def _click_opts(params: dict, p: dict) -> None:
+    p["button"] = _int(params, "button", 1, 3, default=1)
+    p["double"] = _bool(params, "double")
+    p["touch"] = _bool(params, "touch")
+    p["hold_ms"] = _int(params, "hold_ms", 0, MAX_HOLD_MS, default=0)
+
+
 def validate(tool: str, params: dict[str, Any]) -> dict[str, Any]:
-    """Return a cleaned parameter dict, or raise ToolError."""
+    """Return a cleaned parameter dict for the bridge, or raise ToolError."""
     if not isinstance(params, dict):
         raise ToolError("Tool arguments must be a JSON object.")
     p: dict[str, Any] = {}
-    if tool in ("ping", "game_info", "screenshot", "idle_state"):
+    if tool in ("ping", "game_info"):
         return p
-    if tool == "tap":
+    if tool == "screenshot":
+        region = _region(params)
+        if region:
+            p["region"] = region
+        if "max_width" in params:
+            p["max_width"] = _int(params, "max_width", 16, MAX_COORD)
+        if "full_resolution" in params:
+            p["full_resolution"] = _bool(params, "full_resolution")
+        _name(params, "save_as")
+        _bool(params, "return_image", True)
+    elif tool == "tap":
         p["x"] = _num(params, "x", 0, MAX_COORD)
         p["y"] = _num(params, "y", 0, MAX_COORD)
+        _click_opts(params, p)
     elif tool == "swipe":
         p["x1"] = _num(params, "x1", 0, MAX_COORD)
         p["y1"] = _num(params, "y1", 0, MAX_COORD)
         p["x2"] = _num(params, "x2", 0, MAX_COORD)
         p["y2"] = _num(params, "y2", 0, MAX_COORD)
         p["duration_ms"] = _int(params, "duration_ms", 0, MAX_SWIPE_MS, default=300)
+        p["touch"] = _bool(params, "touch", True)
     elif tool == "key":
         name = params.get("name")
         if not isinstance(name, str) or not name:
             raise ToolError("Parameter 'name' must be a key name string, e.g. 'enter' or 'a'.")
         lowered = name.lower()
-        if lowered not in ALLOWED_KEYS and not (len(lowered) == 1 and lowered.isalnum()):
+        if lowered not in ALLOWED_KEYS and not (len(name) == 1 and name.isalnum() and name.isascii()):
             raise ToolError(
                 f"Key '{name}' is not allowed. Allowed: {sorted(ALLOWED_KEYS)} "
-                "or a single letter/digit."
-            )
-        p["name"] = lowered
+                "or a single letter/digit. Use type_text for text.")
+        p["name"] = lowered if len(name) > 1 else name
+        mods = params.get("modifiers", [])
+        if not isinstance(mods, list) or not all(isinstance(m, str) and m.lower() in MODIFIERS for m in mods):
+            raise ToolError(f"Parameter 'modifiers' must be a list of {sorted(MODIFIERS)}.")
+        p["modifiers"] = [m.lower() for m in mods]
+        p["hold_ms"] = _int(params, "hold_ms", 0, MAX_HOLD_MS, default=0)
+    elif tool == "action":
+        p["name"] = _str(params, "name", 128, required=True)
+        p["hold_ms"] = _int(params, "hold_ms", 0, MAX_HOLD_MS, default=100)
+        p["strength"] = _num(params, "strength", 0.0, 1.0, default=1.0)
+    elif tool == "type_text":
+        text = params.get("text")
+        if not isinstance(text, str) or len(text) > MAX_TEXT:
+            raise ToolError(f"Parameter 'text' must be a string of at most {MAX_TEXT} characters.")
+        p["text"] = text
+        _query(params, p)
+        p["clear"] = _bool(params, "clear")
+        p["submit"] = _bool(params, "submit")
+    elif tool == "find_nodes":
+        _query(params, p)
+        p["limit"] = _int(params, "limit", 1, 200, default=50)
+    elif tool == "click":
+        _query(params, p)
+        if not _has_query(p):
+            raise ToolError("click needs path or text_match/name/type/group (see find_nodes).")
+        _click_opts(params, p)
+    elif tool == "wait_for":
+        _query(params, p)
+        p["timeout_ms"] = _int(params, "timeout_ms", 0, MAX_WAIT_MS, default=10000)
+        if "frames" in params:
+            p["frames"] = _int(params, "frames", 1, 3600)
+        if "ms" in params:
+            p["ms"] = _int(params, "ms", 0, MAX_WAIT_MS)
+        state = _str(params, "state", 16)
+        if state is not None:
+            if state not in WAIT_STATES:
+                raise ToolError(f"Parameter 'state' must be one of {sorted(WAIT_STATES)}.")
+            p["state"] = state
+        for key, limit in (("property", 128), ("scene", 512), ("state_key", 256), ("log_contains", 300)):
+            value = _str(params, key, limit)
+            if value:
+                p[key] = value
+        if "equals" in params:
+            if len(json.dumps(params["equals"])) > 4096:
+                raise ToolError("Parameter 'equals' is too large.")
+            p["equals"] = params["equals"]
+        if "changed" in params:
+            p["changed"] = _bool(params, "changed")
+        if not (_has_query(p) or any(k in p for k in ("frames", "ms", "scene", "state_key", "log_contains"))):
+            raise ToolError(
+                "wait_for needs a condition: path/text_match/name/type/group (+ state), "
+                "path + property (+ equals/changed), scene, state_key (+ equals/changed), "
+                "log_contains, frames or ms.")
+        if "property" in p and "path" not in p:
+            raise ToolError("wait_for with 'property' needs 'path'.")
+        if ("property" in p or "state_key" in p) and "equals" not in p and not p.get("changed"):
+            raise ToolError("Give 'equals' (value to wait for) or 'changed': true.")
+    elif tool == "ui_audit":
+        root = _str(params, "root", 512)
+        if root:
+            p["root"] = root
+        p["limit"] = _int(params, "limit", 1, 500, default=100)
     elif tool == "scene_tree":
         p["max_depth"] = _int(params, "max_depth", 1, 12, default=6)
         p["max_nodes"] = _int(params, "max_nodes", 1, 2000, default=300)
+        root = _str(params, "root", 512)
+        if root:
+            p["root"] = root
+        p["visible_only"] = _bool(params, "visible_only")
     elif tool == "node_state":
         path = params.get("path")
         if not isinstance(path, str) or not path or len(path) > 512:
@@ -180,10 +558,37 @@ def validate(tool: str, params: dict[str, Any]) -> dict[str, Any]:
         p["properties"] = props
     elif tool == "set_time_scale":
         p["scale"] = _num(params, "scale", MIN_TIME_SCALE, MAX_TIME_SCALE)
+    elif tool == "set_paused":
+        if "paused" not in params:
+            raise ToolError("Parameter 'paused' (true/false) is required.")
+        p["paused"] = _bool(params, "paused")
+    elif tool in ("idle_state", "game_state"):
+        key = _str(params, "key", 256)
+        if key:
+            p["key"] = key
     elif tool == "advance_offline":
         p["seconds"] = _num(params, "seconds", 0, MAX_OFFLINE_SECONDS)
+    elif tool == "game_command":
+        name = _str(params, "name", 64, required=True)
+        if not COMMAND_RE.match(name or ""):
+            raise ToolError("Parameter 'name' must be a command name (letters, digits, _ . : -).")
+        args = params.get("args", {})
+        if not isinstance(args, dict) or len(json.dumps(args)) > 16384:
+            raise ToolError("Parameter 'args' must be an object (max 16 KiB as JSON).")
+        p["name"] = name
+        p["args"] = args
     elif tool == "recent_logs":
         p["limit"] = _int(params, "limit", 1, 200, default=50)
+    elif tool == "engine_log":
+        levels = params.get("levels", [])
+        if not isinstance(levels, list) or not all(isinstance(x, str) and x in LOG_LEVELS for x in levels):
+            raise ToolError(f"Parameter 'levels' must be a list of {sorted(LOG_LEVELS)}.")
+        p["levels"] = levels
+        p["since_id"] = _int(params, "since_id", 0, 2**31 - 1, default=0)
+        p["limit"] = _int(params, "limit", 1, 500, default=50)
+        contains = _str(params, "contains", 300)
+        if contains:
+            p["contains"] = contains
     else:
         raise ToolError(f"Unknown tool '{tool}'. Call tools/list to see available tools.")
     return p
@@ -201,79 +606,210 @@ def _schema(properties: dict, required: Optional[list] = None) -> dict:
 
 
 _NUM = {"type": "number"}
+_INT = {"type": "integer"}
+_BOOL = {"type": "boolean"}
+_STR = {"type": "string"}
+_INSTANCE = {"type": "string",
+             "description": "Which running game to talk to (from launch_game / GODOT_IDLE_MCP_INSTANCES). Default 'default'."}
+_QUERY = {
+    "path": {"type": "string", "description": "Absolute node path, e.g. /root/Main/UI/Start."},
+    "text_match": {"type": "string", "description": "Text the player sees on it (button/label/field text or placeholder, rich text, a text meta, or else its tooltip). Case-insensitive substring unless exact=true."},
+    "exact": _BOOL,
+    "name": {"type": "string", "description": "Node name, wildcards * and ? allowed."},
+    "type": {"type": "string", "description": "Godot class (Button, LineEdit...) or script class_name."},
+    "group": _STR,
+    "root": {"type": "string", "description": "Only search under this node path."},
+    "visible_only": {"type": "boolean", "description": "Default true: skip hidden nodes."},
+    "interactive_only": {"type": "boolean", "description": "Only enabled buttons, fields, sliders, lists."},
+    "index": {"type": "integer", "description": "Which match to use when several match (0 = first)."},
+}
+_CLICK = {
+    "button": {"type": "integer", "description": "1 left (default), 2 right, 3 middle."},
+    "double": _BOOL,
+    "touch": {"type": "boolean", "description": "Send screen-touch events instead of a mouse click (mobile UIs)."},
+    "hold_ms": {"type": "integer", "description": "Keep pressed this long (long-press)."},
+}
+
 TOOLS: list[dict[str, Any]] = [
     {
         "name": "ping",
         "description": "Check the bridge is alive. Returns pong and bridge version.",
-        "inputSchema": _schema({}),
+        "inputSchema": _schema({"instance": _INSTANCE}),
     },
     {
         "name": "game_info",
-        "description": "Godot version, current scene, viewport size, FPS, OS, debug flag.",
-        "inputSchema": _schema({}),
+        "description": "Godot version, current scene, viewport and window size, content scale, FPS, paused, focused/hovered control, the project's input actions, autoloads, and the game's debug commands (if any).",
+        "inputSchema": _schema({"instance": _INSTANCE}),
     },
     {
         "name": "screenshot",
-        "description": "Capture the game viewport as a PNG image. Coordinates for tap/swipe are in viewport pixels; use game_info for the size.",
-        "inputSchema": _schema({}),
+        "description": "Capture the game as a PNG. The image is in viewport pixels, the same x/y that tap/click/find_nodes use, even when the game scales its content (full_resolution=true keeps the rendered pixels instead). region crops [x,y,w,h]; max_width shrinks the image (saves tokens); save_as keeps a copy in the artifacts folder; return_image=false only saves.",
+        "inputSchema": _schema({
+            "instance": _INSTANCE,
+            "region": {"type": "array", "items": _INT, "description": "[x, y, width, height]"},
+            "max_width": _INT,
+            "full_resolution": {"type": "boolean", "description": "Keep the rendered pixels when the game scales its content (image then differs from tap coordinates)."},
+            "save_as": {"type": "string", "description": "File name in the artifacts folder (.png added)."},
+            "return_image": {"type": "boolean", "description": "Default true."},
+        }),
+    },
+    {
+        "name": "screenshot_compare",
+        "description": "Visual regression: take a screenshot (or use a saved one) and compare it with a saved baseline in the artifacts folder. Returns changed pixel ratio and box, saves a diff image (changes in red). update_baseline='missing' (default) writes the baseline when there is none yet; 'always' replaces it.",
+        "inputSchema": _schema({
+            "instance": _INSTANCE,
+            "baseline": {"type": "string", "description": "Baseline file name in the artifacts folder."},
+            "current": {"type": "string", "description": "Compare this saved file instead of a fresh screenshot."},
+            "region": {"type": "array", "items": _INT},
+            "threshold": {"type": "integer", "description": "Per-channel tolerance 0-255 (default 16)."},
+            "max_changed_ratio": {"type": "number", "description": "Pass if changed ratio <= this (default 0.001)."},
+            "update_baseline": {"type": "string", "enum": ["never", "missing", "always"]},
+            "return_diff": {"type": "boolean", "description": "Also return the diff image when something changed (default true)."},
+        }, ["baseline"]),
+    },
+    {
+        "name": "find_nodes",
+        "description": "Find nodes the way a tester describes them: by visible text, name pattern, type or group. Returns path, type, text, rect and center (viewport pixels), disabled/visible. Searches the whole tree, including autoload UI layers.",
+        "inputSchema": _schema(dict(_QUERY, instance=_INSTANCE, limit=_INT)),
+    },
+    {
+        "name": "click",
+        "description": "Click a node found by path or by what it shows (text_match etc.) with a real pointer click at its center. Errors if it is hidden, disabled or off screen, and warns when another control is under the pointer (overlap / z-order bugs).",
+        "inputSchema": _schema(dict(_QUERY, **_CLICK, instance=_INSTANCE)),
     },
     {
         "name": "tap",
-        "description": "Tap at viewport coordinates (x, y). Sends touch + mouse button events.",
-        "inputSchema": _schema({"x": _NUM, "y": _NUM}, ["x", "y"]),
+        "description": "Click/tap at viewport coordinates (x, y). Mouse click by default; touch=true for touch events. Reports which control was under the pointer.",
+        "inputSchema": _schema(dict({"x": _NUM, "y": _NUM, "instance": _INSTANCE}, **_CLICK), ["x", "y"]),
     },
     {
         "name": "swipe",
-        "description": "Swipe/drag from (x1, y1) to (x2, y2) over duration_ms (default 300).",
+        "description": "Drag from (x1, y1) to (x2, y2) over duration_ms (default 300). Touch drag by default; touch=false drags with the mouse.",
         "inputSchema": _schema(
-            {"x1": _NUM, "y1": _NUM, "x2": _NUM, "y2": _NUM,
-             "duration_ms": {"type": "integer"}}, ["x1", "y1", "x2", "y2"]),
+            {"x1": _NUM, "y1": _NUM, "x2": _NUM, "y2": _NUM, "duration_ms": _INT,
+             "touch": _BOOL, "instance": _INSTANCE}, ["x1", "y1", "x2", "y2"]),
+    },
+    {
+        "name": "type_text",
+        "description": "Type any text (Unicode, e.g. Chinese) into a field. Pick the field with path/text_match (its placeholder counts) or type into the focused control. clear=true empties it first; submit=true presses enter.",
+        "inputSchema": _schema(dict(_QUERY, text=_STR, clear=_BOOL, submit=_BOOL, instance=_INSTANCE), ["text"]),
     },
     {
         "name": "key",
-        "description": "Press a key: enter/escape/space/tab/backspace/delete/arrows/home/end/pageup/pagedown or one letter/digit.",
-        "inputSchema": _schema({"name": {"type": "string"}}, ["name"]),
+        "description": "Press a key: enter/escape/space/tab/backspace/delete/insert/arrows/home/end/pageup/pagedown/shift/ctrl/alt/meta/f1-f12 or one letter/digit. modifiers=['ctrl'] etc.; hold_ms keeps it down (e.g. walking).",
+        "inputSchema": _schema({"name": _STR, "modifiers": {"type": "array", "items": _STR},
+                                "hold_ms": _INT, "instance": _INSTANCE}, ["name"]),
+    },
+    {
+        "name": "action",
+        "description": "Press a project Input Map action (see game_info.input_actions), e.g. move_left for 800 ms. Works for code that polls Input.is_action_pressed and for input handlers.",
+        "inputSchema": _schema({"name": _STR, "hold_ms": _INT, "strength": _NUM, "instance": _INSTANCE}, ["name"]),
+    },
+    {
+        "name": "wait_for",
+        "description": "Wait (real time, up to 120 s) until a condition holds instead of guessing sleeps. One of: a node query (path/text_match/...) with state exists|visible (default)|gone|enabled; path + property + equals (or changed=true); scene (res:// path); state_key (dotted key in the game's mcp_get_state) + equals (or changed=true); log_contains (engine log line after the call starts); or plain frames / ms.",
+        "inputSchema": _schema(dict(_QUERY, instance=_INSTANCE, state={"type": "string", "enum": sorted(WAIT_STATES)},
+                                    property=_STR, equals={}, changed=_BOOL, scene=_STR, state_key=_STR,
+                                    log_contains=_STR, frames=_INT, ms=_INT, timeout_ms=_INT)),
+    },
+    {
+        "name": "ui_audit",
+        "description": "Check the visible UI for problems a human sees by eye: text cut off by its box, buttons/fields outside the screen, buttons overlapping each other, clickable controls with zero size. Run it after opening each screen/window.",
+        "inputSchema": _schema({"root": _STR, "limit": _INT, "instance": _INSTANCE}),
     },
     {
         "name": "scene_tree",
-        "description": "Snapshot of the scene tree (name, type, path) with depth and node-count caps.",
+        "description": "Snapshot of the scene tree (name, type, path, visible text) with depth and node-count caps. root picks a subtree (e.g. an autoload such as /root/Wins); visible_only skips hidden branches.",
         "inputSchema": _schema(
-            {"max_depth": {"type": "integer"}, "max_nodes": {"type": "integer"}}),
+            {"max_depth": _INT, "max_nodes": _INT, "root": _STR, "visible_only": _BOOL, "instance": _INSTANCE}),
     },
     {
         "name": "node_state",
-        "description": "Read named properties of one node by path (read-only, type-safe serialization). Empty properties returns basic info only.",
+        "description": "Read named properties of one node by path (read-only, type-safe serialization), plus its text, rect and state.",
         "inputSchema": _schema(
-            {"path": {"type": "string"},
-             "properties": {"type": "array", "items": {"type": "string"}}}, ["path"]),
+            {"path": _STR, "properties": {"type": "array", "items": _STR}, "instance": _INSTANCE}, ["path"]),
+    },
+    {
+        "name": "game_state",
+        "description": "The game's own state summary: mcp_get_state() on the node in group 'mcp_debug' (screen, account, gold, open windows... whatever the game exposes). key picks one dotted path, e.g. 'save.gold'.",
+        "inputSchema": _schema({"key": _STR, "instance": _INSTANCE}),
+    },
+    {
+        "name": "game_command",
+        "description": "Run one of the game's own debug commands: mcp_command(name, args) on the 'mcp_debug' node (list them in game_info.game_commands). Use for setup shortcuts the game chooses to offer (give gold, jump to a screen); the game decides what exists.",
+        "inputSchema": _schema({"name": _STR, "args": {"type": "object"}, "instance": _INSTANCE}, ["name"]),
     },
     {
         "name": "set_time_scale",
-        "description": f"Set Engine.time_scale ({MIN_TIME_SCALE}..{MAX_TIME_SCALE}). Useful to fast-forward idle ticks. Note: timers using real time are unaffected.",
-        "inputSchema": _schema({"scale": _NUM}, ["scale"]),
+        "description": f"Set Engine.time_scale ({MIN_TIME_SCALE}..{MAX_TIME_SCALE}) to fast-forward or slow the game. Timers using real time are unaffected.",
+        "inputSchema": _schema({"scale": _NUM, "instance": _INSTANCE}, ["scale"]),
+    },
+    {
+        "name": "set_paused",
+        "description": "Pause or resume the scene tree (get_tree().paused), e.g. to freeze a moment for screenshots. The bridge keeps answering while paused.",
+        "inputSchema": _schema({"paused": _BOOL, "instance": _INSTANCE}, ["paused"]),
     },
     {
         "name": "idle_state",
-        "description": "Call mcp_get_state() on the first node in group 'mcp_debug' and return its Dictionary (currencies, rates, save version...). Errors clearly if the game has not implemented it.",
-        "inputSchema": _schema({}),
+        "description": "Same as game_state (kept for idle games): mcp_get_state() on the 'mcp_debug' node.",
+        "inputSchema": _schema({"key": _STR, "instance": _INSTANCE}),
     },
     {
         "name": "advance_offline",
         "description": "Call mcp_advance_offline(seconds) on the 'mcp_debug' node to simulate offline earnings without waiting. Max 7 days per call.",
-        "inputSchema": _schema({"seconds": _NUM}, ["seconds"]),
+        "inputSchema": _schema({"seconds": _NUM, "instance": _INSTANCE}, ["seconds"]),
+    },
+    {
+        "name": "engine_log",
+        "description": "Engine errors, warnings and printed lines captured inside the game (SCRIPT ERROR, push_error, push_warning, print). Filter by levels (error/warning/script/shader/print/stderr) and contains; since_id returns only newer entries. Needs Godot 4.5+.",
+        "inputSchema": _schema({"levels": {"type": "array", "items": _STR}, "contains": _STR,
+                                "since_id": _INT, "limit": _INT, "instance": _INSTANCE}),
     },
     {
         "name": "recent_logs",
-        "description": "Recent bridge event log entries (connections, tool calls, errors). Engine errors are not captured; see README limitations.",
-        "inputSchema": _schema({"limit": {"type": "integer"}}),
+        "description": "Recent bridge event log entries (connections, tool calls, errors) and messages the game sent with log_event().",
+        "inputSchema": _schema({"limit": _INT, "instance": _INSTANCE}),
+    },
+    {
+        "name": "launch_game",
+        "description": "Start the configured Godot project (GODOT_BIN, GODOT_PROJECT) as a debug run with the bridge enabled, wait until the bridge answers, and keep its console output. args go after '--' (the game's own user args, e.g. ['--server=http://127.0.0.1:18081']). Several instances can run at once (e.g. instance='member' for a second client). Restarts an instance that is already running.",
+        "inputSchema": _schema({
+            "instance": _INSTANCE,
+            "args": {"type": "array", "items": _STR, "description": "User args passed after '--'."},
+            "resolution": {"type": "string", "description": "Window size like 1280x720 (portrait: 720x1280)."},
+            "headless": {"type": "boolean", "description": "No window/renderer (screenshots will fail)."},
+            "clean_user_data": {"type": "boolean", "description": "Start with an empty user:// folder (no saved login, settings or saves from earlier runs)."},
+            "port": _INT,
+            "wait_ready_ms": {"type": "integer", "description": "How long to wait for the bridge (default 30000)."},
+        }),
+    },
+    {
+        "name": "stop_game",
+        "description": "Stop a game started with launch_game and return the end of its output.",
+        "inputSchema": _schema({"instance": _INSTANCE}),
+    },
+    {
+        "name": "game_output",
+        "description": "Console output (stdout+stderr) of a game started with launch_game: engine errors from startup, the game's own print lines. Filter with contains; since_line returns only newer lines.",
+        "inputSchema": _schema({"instance": _INSTANCE, "contains": _STR, "since_line": _INT, "limit": _INT}),
     },
 ]
 TOOL_NAMES = {t["name"] for t in TOOLS}
+LOCAL_TOOLS = {"launch_game", "stop_game", "game_output", "screenshot_compare"}
 
 
 # --------------------------------------------------------------------------
-# MCP dispatch
+# Server state: instances, launched games, artifacts
 # --------------------------------------------------------------------------
+
+def _tool_text(text: str, is_error: bool = False) -> dict:
+    return {"content": [{"type": "text", "text": text}], "isError": is_error}
+
+
+def _json(data: Any) -> str:
+    # compact: node lists and trees are read by a model, not a person
+    return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+
 
 def _result(msg_id: Any, result: Any) -> dict:
     return {"jsonrpc": "2.0", "id": msg_id, "result": result}
@@ -284,62 +820,342 @@ def _error(msg_id: Any, code: int, message: str) -> dict:
             "error": {"code": code, "message": message}}
 
 
-def _tool_text(text: str, is_error: bool = False) -> dict:
-    return {"content": [{"type": "text", "text": text}], "isError": is_error}
+class Server:
+    def __init__(self, bridge_factory: Optional[Callable[[str], BridgeClient]] = None,
+                 env: Optional[dict] = None):
+        self.env = dict(os.environ if env is None else env)
+        self.host = self.env.get("GODOT_IDLE_MCP_HOST", "127.0.0.1")
+        self.base_port = int(self.env.get("GODOT_IDLE_MCP_PORT", "6510"))
+        self.token = self.env.get("GODOT_IDLE_MCP_TOKEN", "")
+        self.ports: dict[str, int] = {"default": self.base_port}
+        for item in self.env.get("GODOT_IDLE_MCP_INSTANCES", "").split(","):
+            if "=" in item:
+                name, _, port = item.partition("=")
+                name = name.strip().lower()
+                if INSTANCE_RE.match(name) and port.strip().isdigit():
+                    self.ports[name] = int(port)
+        self.artifacts = os.path.abspath(self.env.get("GODOT_IDLE_MCP_ARTIFACTS", "godot-mcp-artifacts"))
+        self.games: dict[str, GameProcess] = {}
+        self.seen_errors: dict[str, int] = {}
+        self._factory = bridge_factory
 
+    # -- instances --------------------------------------------------------
 
-def call_tool(name: str, arguments: dict, bridge: BridgeClient) -> dict:
-    if name not in TOOL_NAMES:
-        return _tool_text(
-            f"Unknown tool '{name}'. Available: {sorted(TOOL_NAMES)}", is_error=True)
-    try:
-        params = validate(name, arguments or {})
-        result = bridge.call(name, params)
-    except ToolError as exc:
-        return _tool_text(str(exc), is_error=True)
-    if name == "screenshot" and isinstance(result, dict) and result.get("png_base64"):
-        return {
-            "content": [
-                {"type": "image", "data": result["png_base64"], "mimeType": "image/png"},
-                {"type": "text",
-                 "text": f"Screenshot {result.get('width')}x{result.get('height')} (viewport pixels)."},
-            ],
-            "isError": False,
-        }
-    return _tool_text(json.dumps(result, ensure_ascii=False, indent=2))
+    @staticmethod
+    def instance(arguments: dict) -> str:
+        name = arguments.get("instance", "default")
+        if not isinstance(name, str) or not INSTANCE_RE.match(name):
+            raise ToolError("Parameter 'instance' must be a short lowercase name (a-z, 0-9, _ -).")
+        return name
+
+    def bridge(self, instance: str) -> BridgeClient:
+        if self._factory is not None:
+            return self._factory(instance)
+        game = self.games.get(instance)
+        if game is not None:
+            return BridgeClient(self.host, game.port, game.token)
+        if instance not in self.ports:
+            raise ToolError(
+                f"Unknown instance '{instance}'. Known: {sorted(set(self.ports) | set(self.games))}. "
+                "Start it with launch_game(instance=...) or list it in GODOT_IDLE_MCP_INSTANCES.")
+        return BridgeClient(self.host, self.ports[instance], self.token)
+
+    def _error_note(self, instance: str, client: Optional[BridgeClient]) -> str:
+        total = client.last_errors_total if client else None
+        if total is None or total < 0:
+            return ""
+        seen = self.seen_errors.get(instance, 0)
+        self.seen_errors[instance] = total
+        new = total - seen
+        if new > 0:
+            return (f"\n\n⚠ {new} new engine error(s) in the game since the last check "
+                    f"({total} so far). Read them with engine_log(levels=['error','script']).")
+        return ""
+
+    # -- artifacts --------------------------------------------------------
+
+    def artifact_path(self, name: str) -> str:
+        os.makedirs(self.artifacts, exist_ok=True)
+        path = os.path.abspath(os.path.join(self.artifacts, name + ".png"))
+        if os.path.dirname(path) != self.artifacts:
+            raise ToolError("Bad artifact name.")
+        return path
+
+    def _write(self, name: str, data: bytes) -> str:
+        path = self.artifact_path(name)
+        with open(path, "wb") as fh:
+            fh.write(data)
+        return path
+
+    def _read(self, name: str) -> bytes:
+        path = self.artifact_path(name)
+        if not os.path.isfile(path):
+            raise ToolError(f"No file '{name}.png' in the artifacts folder ({self.artifacts}).")
+        with open(path, "rb") as fh:
+            return fh.read()
+
+    # -- dispatch ---------------------------------------------------------
+
+    def call_tool(self, name: str, arguments: dict) -> dict:
+        if name not in TOOL_NAMES:
+            return _tool_text(f"Unknown tool '{name}'. Available: {sorted(TOOL_NAMES)}", is_error=True)
+        if not isinstance(arguments, dict):
+            return _tool_text("Tool arguments must be a JSON object.", is_error=True)
+        client: Optional[BridgeClient] = None
+        instance = "default"
+        try:
+            instance = self.instance(arguments)
+            if name in LOCAL_TOOLS:
+                return getattr(self, "_tool_" + name)(instance, arguments)
+            params = validate(name, arguments)
+            client = self.bridge(instance)
+            method = "game_state" if name == "idle_state" else name
+            result = client.call(method, params, timeout=self._timeout(name, params))
+        except ToolError as exc:
+            return _tool_text(str(exc) + self._error_note(instance, client), is_error=True)
+        note = self._error_note(instance, client)
+        if name == "screenshot" and isinstance(result, dict) and result.get("png_base64"):
+            return self._screenshot_result(arguments, result, note)
+        return _tool_text(_json(result) + note)
+
+    @staticmethod
+    def _timeout(name: str, params: dict) -> float:
+        if name == "wait_for":
+            return (max(params.get("timeout_ms", 0), params.get("ms", 0)) / 1000.0 + 10.0
+                    + params.get("frames", 0) / 10.0)
+        if name in ("key", "action", "tap", "click"):
+            return params.get("hold_ms", 0) / 1000.0 * 2 + 10.0
+        if name == "swipe":
+            return params.get("duration_ms", 0) / 1000.0 + 10.0
+        if name in ("screenshot", "game_command", "ui_audit", "find_nodes"):
+            return 30.0
+        return 10.0
+
+    def _screenshot_result(self, arguments: dict, result: dict, note: str) -> dict:
+        save_as = _name(arguments, "save_as")
+        want_image = _bool(arguments, "return_image", True)
+        text = f"Screenshot {result.get('width')}x{result.get('height')}"
+        ppu = result.get("pixels_per_unit", 1)
+        if ppu not in (None, 1, 1.0):
+            text += (f"; viewport is {result.get('viewport_width')}x{result.get('viewport_height')}, "
+                     f"{ppu} image pixels per tap/click coordinate (divide image x/y by {ppu})")
+        else:
+            text += " = viewport pixels (image x/y are tap/click coordinates)"
+        if (result.get("native_width"), result.get("native_height")) != (result.get("width"), result.get("height")) \
+                and ppu in (1, 1.0):
+            text += f"; rendered at {result.get('native_width')}x{result.get('native_height')}, scaled to the viewport"
+        if save_as:
+            text += f". Saved to {self._write(save_as, base64.b64decode(result['png_base64']))}"
+        content: list[dict] = []
+        if want_image:
+            content.append({"type": "image", "data": result["png_base64"], "mimeType": "image/png"})
+        content.append({"type": "text", "text": text + "." + note})
+        return {"content": content, "isError": False}
+
+    # -- local tools ------------------------------------------------------
+
+    def _tool_screenshot_compare(self, instance: str, arguments: dict) -> dict:
+        baseline = _name(arguments, "baseline", required=True)
+        current_name = _name(arguments, "current")
+        threshold = _int(arguments, "threshold", 0, 255, default=16)
+        max_ratio = _num(arguments, "max_changed_ratio", 0.0, 1.0, default=0.001)
+        update = arguments.get("update_baseline", "missing")
+        if update not in ("never", "missing", "always"):
+            raise ToolError("update_baseline must be never, missing or always.")
+        return_diff = _bool(arguments, "return_diff", True)
+        region = _region(arguments)
+        note = ""
+        if current_name:
+            current = self._read(current_name)
+        else:
+            client = self.bridge(instance)
+            try:
+                result = client.call("screenshot", {"region": region} if region else {}, timeout=30.0)
+            finally:
+                note = self._error_note(instance, client)
+            current = base64.b64decode(result["png_base64"])
+            self._write(baseline + ".current", current)
+        base_path = self.artifact_path(baseline)
+        if update == "always" or (update == "missing" and not os.path.isfile(base_path)):
+            self._write(baseline, current)
+            return _tool_text(_json({"baseline_written": base_path,
+                                     "note": "No comparison: the current screenshot is now the baseline."}) + note)
+        cmp = compare_images(self._read(baseline), current, threshold)
+        if not cmp["same_size"]:
+            return _tool_text(_json({"passed": False, "reason": "size differs",
+                                     "baseline_size": cmp["size_a"], "current_size": cmp["size_b"]}) + note)
+        diff_png = cmp.pop("diff_png")
+        out = dict(cmp, passed=cmp["changed_ratio"] <= max_ratio, threshold=threshold,
+                   max_changed_ratio=max_ratio, baseline=base_path)
+        content: list[dict] = []
+        if diff_png:
+            out["diff"] = self._write(baseline + ".diff", diff_png)
+            if return_diff:
+                content.append({"type": "image", "data": base64.b64encode(diff_png).decode(),
+                                "mimeType": "image/png"})
+        content.append({"type": "text", "text": _json(out) + note})
+        return {"content": content, "isError": False}
+
+    def _tool_launch_game(self, instance: str, arguments: dict) -> dict:
+        project = self.env.get("GODOT_PROJECT", "")
+        if not project or not os.path.isfile(os.path.join(project, "project.godot")):
+            raise ToolError("Set GODOT_PROJECT (a folder with project.godot) in the MCP server's env to use launch_game.")
+        args = arguments.get("args", [])
+        if (not isinstance(args, list) or len(args) > MAX_LAUNCH_ARGS
+                or not all(isinstance(a, str) and 0 < len(a) <= 300 and "\x00" not in a for a in args)):
+            raise ToolError(f"Parameter 'args' must be a list of up to {MAX_LAUNCH_ARGS} strings (300 chars each).")
+        resolution = _str(arguments, "resolution", 16)
+        if resolution and not RESOLUTION_RE.match(resolution):
+            raise ToolError("Parameter 'resolution' must look like 1280x720.")
+        headless = _bool(arguments, "headless")
+        clean = _bool(arguments, "clean_user_data")
+        wait_ms = _int(arguments, "wait_ready_ms", 0, MAX_WAIT_MS, default=30000)
+        if "port" in arguments:
+            port = _int(arguments, "port", 1024, 65535)
+        else:
+            port = self.ports.get(instance) or self._free_port()
+        if instance in self.games:
+            self.games.pop(instance).stop()
+        token = self.token or secrets.token_hex(16)
+        command = shlex.split(self.env.get("GODOT_IDLE_MCP_WRAPPER", ""))
+        command += [self.env.get("GODOT_BIN", "godot"), "--path", project]
+        command += shlex.split(self.env.get("GODOT_IDLE_MCP_GODOT_ARGS", ""))
+        if headless:
+            command.append("--headless")
+        if resolution:
+            command += ["--resolution", resolution]
+        if args:
+            command += ["--"] + args  # user args only: the game reads them, Godot does not
+        child_env = dict(self.env, GODOT_IDLE_MCP_TOKEN=token, GODOT_IDLE_MCP_PORT=str(port))
+        user_data = None
+        if clean:
+            # user:// lives under XDG_DATA_HOME (Linux) / APPDATA (Windows): point both at an
+            # empty folder so saved logins, settings and saves from earlier runs don't leak in
+            user_data = tempfile.mkdtemp(prefix=f"godot-mcp-{instance}-")
+            child_env["XDG_DATA_HOME"] = user_data
+            child_env["APPDATA"] = user_data
+        try:
+            proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, env=child_env, start_new_session=True)
+        except OSError as exc:
+            raise ToolError(f"Could not start Godot ({command[0]}): {exc}") from None
+        game = GameProcess(proc, port, token, command)
+        self.games[instance] = game
+        self.ports[instance] = port
+        self.seen_errors.pop(instance, None)
+        deadline = time.time() + wait_ms / 1000.0
+        client = BridgeClient(self.host, port, token, timeout=2.0)
+        info = None
+        while time.time() < deadline:
+            if not game.running():
+                game.reader.join(timeout=2)
+                tail = game.output(limit=40)
+                del self.games[instance]
+                raise ToolError(f"Godot exited with code {proc.poll()} before the bridge answered. "
+                                "Last output:\n" + "\n".join(l["text"] for l in tail["lines"]))
+            try:
+                info = client.call("game_info", {})
+                break
+            except ToolError:
+                time.sleep(0.3)
+        out: dict[str, Any] = {"instance": instance, "port": port, "pid": proc.pid,
+                               "command": " ".join(shlex.quote(c) for c in command), "ready": info is not None}
+        if user_data:
+            out["user_data"] = user_data
+        if info is None:
+            tail = game.output(limit=20)
+            out["note"] = ("The bridge did not answer in time. Is the godot_idle_mcp autoload enabled in the "
+                           "project? Last output: " + " | ".join(l["text"] for l in tail["lines"]))
+        else:
+            self.seen_errors[instance] = client.last_errors_total or 0
+            out["game_info"] = {k: info.get(k) for k in ("godot_version", "current_scene", "viewport_width",
+                                                        "viewport_height", "engine_log", "has_mcp_debug")}
+            errors = game.output(contains="ERROR", limit=10)
+            if errors["lines"]:
+                out["startup_errors"] = [l["text"] for l in errors["lines"]]
+        return _tool_text(_json(out), is_error=info is None)
+
+    @staticmethod
+    def _free_port() -> int:
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            return s.getsockname()[1]
+
+    def _game(self, instance: str) -> GameProcess:
+        game = self.games.get(instance)
+        if game is None:
+            raise ToolError(f"No game started with launch_game as instance '{instance}'. "
+                            f"Started: {sorted(self.games)}")
+        return game
+
+    def _tool_stop_game(self, instance: str, arguments: dict) -> dict:
+        game = self._game(instance)
+        code = game.stop()
+        del self.games[instance]
+        tail = game.output(limit=20)
+        return _tool_text(_json({"instance": instance, "exit_code": code,
+                                 "last_output": [l["text"] for l in tail["lines"]]}))
+
+    def _tool_game_output(self, instance: str, arguments: dict) -> dict:
+        game = self._game(instance)
+        since = _int(arguments, "since_line", 0, 2**31 - 1, default=0)
+        limit = _int(arguments, "limit", 1, 1000, default=100)
+        contains = _str(arguments, "contains", 300) or ""
+        return _tool_text(_json(game.output(since, contains, limit)))
+
+    def stop_all(self) -> None:
+        for game in list(self.games.values()):
+            try:
+                game.stop()
+            except Exception:  # noqa: BLE001 - best effort at exit
+                pass
+        self.games.clear()
+
+    # -- MCP --------------------------------------------------------------
+
+    def handle_message(self, msg: Any) -> Optional[dict]:
+        """Handle one JSON-RPC message. Returns None for notifications."""
+        if not isinstance(msg, dict):
+            return _error(None, -32600, "Invalid Request: expected a JSON object.")
+        method = msg.get("method")
+        msg_id = msg.get("id")
+        if msg_id is None:
+            return None  # notification: never respond
+        params = msg.get("params") or {}
+        if method == "initialize":
+            requested = params.get("protocolVersion")
+            version = requested if requested in SUPPORTED_PROTOCOL_VERSIONS \
+                else DEFAULT_PROTOCOL_VERSION
+            return _result(msg_id, {
+                "protocolVersion": version,
+                "capabilities": {"tools": {"listChanged": False}},
+                "serverInfo": {"name": "godot-idle-mcp", "version": VERSION},
+            })
+        if method == "ping":
+            return _result(msg_id, {})
+        if method == "tools/list":
+            return _result(msg_id, {"tools": TOOLS})
+        if method == "tools/call":
+            name = params.get("name", "")
+            arguments = params.get("arguments") or {}
+            return _result(msg_id, self.call_tool(name, arguments))
+        return _error(msg_id, -32601, f"Method not found: {method}")
 
 
 def handle_message(msg: Any, bridge_factory: Callable[[], BridgeClient]) -> Optional[dict]:
-    """Handle one JSON-RPC message. Returns None for notifications."""
-    if not isinstance(msg, dict):
-        return _error(None, -32600, "Invalid Request: expected a JSON object.")
-    method = msg.get("method")
-    msg_id = msg.get("id")
-    if msg_id is None:
-        return None  # notification: never respond
-    params = msg.get("params") or {}
-    if method == "initialize":
-        requested = params.get("protocolVersion")
-        version = requested if requested in SUPPORTED_PROTOCOL_VERSIONS \
-            else DEFAULT_PROTOCOL_VERSION
-        return _result(msg_id, {
-            "protocolVersion": version,
-            "capabilities": {"tools": {"listChanged": False}},
-            "serverInfo": {"name": "godot-idle-mcp", "version": VERSION},
-        })
-    if method == "ping":
-        return _result(msg_id, {})
-    if method == "tools/list":
-        return _result(msg_id, {"tools": TOOLS})
-    if method == "tools/call":
-        name = params.get("name", "")
-        arguments = params.get("arguments") or {}
-        return _result(msg_id, call_tool(name, arguments, bridge_factory()))
-    return _error(msg_id, -32601, f"Method not found: {method}")
+    """0.1.0 entry point, kept for callers that pass a single-bridge factory."""
+    return Server(bridge_factory=lambda _instance: bridge_factory()).handle_message(msg)
 
 
 def main() -> int:
-    bridge_factory = BridgeClient.from_env
+    server = Server()
+    atexit.register(server.stop_all)
+
+    def _terminate(*_: Any) -> None:
+        server.stop_all()
+        sys.exit(0)
+
+    signal.signal(signal.SIGTERM, _terminate)
     for line in sys.stdin:
         line = line.strip()
         if not line:
@@ -349,10 +1165,11 @@ def main() -> int:
         except ValueError:
             response: Optional[dict] = _error(None, -32700, "Parse error: invalid JSON.")
         else:
-            response = handle_message(msg, bridge_factory)
+            response = server.handle_message(msg)
         if response is not None:
             sys.stdout.write(json.dumps(response, ensure_ascii=False) + "\n")
             sys.stdout.flush()
+    server.stop_all()
     return 0
 
 

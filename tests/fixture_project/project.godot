@@ -1,0 +1,36 @@
+; Fixture project for the live bridge tests (tests/test_godot_live.py).
+; The test copies addons/godot_idle_mcp/ next to this file in a temp dir.
+
+config_version=5
+
+[application]
+
+config/name="godot-idle-mcp fixture"
+run/main_scene="res://main.tscn"
+config/features=PackedStringArray("4.7", "GL Compatibility")
+
+[autoload]
+
+GodotIdleMcpBridge="*res://addons/godot_idle_mcp/bridge.gd"
+
+[display]
+
+window/size/viewport_width=640
+window/size/viewport_height=360
+
+[godot_idle_mcp]
+
+text_metas=PackedStringArray("words")
+
+[input]
+
+move_right={
+"deadzone": 0.2,
+"events": [Object(InputEventKey,"resource_local_to_scene":false,"resource_name":"","device":-1,"window_id":0,"alt_pressed":false,"shift_pressed":false,"ctrl_pressed":false,"meta_pressed":false,"pressed":false,"keycode":4194321,"physical_keycode":0,"key_label":0,"unicode":0,"location":0,"echo":false,"script":null)
+]
+}
+
+[rendering]
+
+renderer/rendering_method="gl_compatibility"
+renderer/rendering_method.mobile="gl_compatibility"

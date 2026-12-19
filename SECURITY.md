@@ -25,9 +25,23 @@ debug build, with a secret token**.
   offline-second ranges are checked in the Python server and again in the
   bridge. Requests are capped at 64 KiB, connections have a 10 s deadline,
   responses are capped at 16 MiB.
-- **Read-mostly.** `node_state` only reads named properties. The mutating
-  tools are input simulation, `Engine.time_scale`, and your own
-  `mcp_advance_offline` implementation.
+- **Read-mostly.** `node_state`, `find_nodes`, `scene_tree` and `ui_audit`
+  only read. The mutating tools are input simulation (clicks, keys, input
+  actions, typed text), `Engine.time_scale`, pausing the tree, and the
+  game-side hooks you write yourself (`mcp_command`, `mcp_advance_offline`).
+  `game_command` only forwards a name and JSON args to your `mcp_command`;
+  refuse anything you did not list.
+- **Launching is fixed by configuration.** `launch_game` runs only the
+  `GODOT_BIN` and `GODOT_PROJECT` set in the MCP server's environment
+  (optionally behind `GODOT_IDLE_MCP_WRAPPER`). Arguments from the agent are
+  placed after `--`, where Godot hands them to the game as user arguments and
+  does not read them itself (no `--script`, no other project). Each launch gets
+  a fresh random token unless you set one.
+- **Files stay in one folder.** Screenshots, baselines and diffs are written
+  only inside `GODOT_IDLE_MCP_ARTIFACTS`; names are plain file names (no
+  paths). The bridge itself still has no file access.
+- **Engine log capture** keeps the last 500 engine messages in memory in the
+  debug build. If your game prints secrets, the agent can read them.
 
 ## Rules for use
 

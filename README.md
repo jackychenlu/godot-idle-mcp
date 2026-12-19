@@ -1,10 +1,8 @@
 # godot-idle-mcp
 
-給 Godot 放置／idle 遊戲的最小版 MCP 除錯工具：讓 AI agent 看得到跑起來的遊戲畫面、點得動 UI、讀得到場景與放置狀態，還能模擬離線收益，不用等真實時間。
+讓 AI agent 實際「玩」你的 Godot 遊戲來測試：看畫面、照字找按鈕點、打中文、按住方向鍵走路、等畫面切換、抓引擎錯誤、比對截圖，還能自己開關遊戲、同時開兩個客戶端測多人。原本為放置遊戲做的離線收益模擬也保留。
 
-> **English summary:** A minimal, original MCP server + Godot debug bridge for idle games. Python 3 stdlib only (zero dependencies), Godot 4.7 addon, localhost-only TCP with token auth, debug builds only, no eval. 12 tools: ping, game_info, screenshot, tap, swipe, key, scene_tree, node_state, set_time_scale, idle_state, advance_offline, recent_logs. MIT licensed.
-
-市面上的通用 Godot MCP 工具動輒兩百個工具，場景編輯、TileMap、3D 動畫對「UI 程式建立、場景極少」的放置遊戲幾乎用不到。這個專案只做放置遊戲真正缺的那一小組：**看畫面、點 UI、讀狀態、跳時間**。
+> **English summary:** An original MCP server + Godot debug bridge for AI play-testing. Python 3 stdlib only (zero dependencies), Godot 4.5+ addon (4.7 tested), localhost-only TCP with token auth, debug builds only, no eval. 26 tools: find/click nodes by visible text, Unicode typing, input actions with hold, wait_for conditions, engine error capture, UI audit, screenshot baselines + diffs, game-defined state and commands, and launching/stopping several game instances. MIT licensed.
 
 ## 架構
 
@@ -13,12 +11,15 @@ AI agent (Claude Code / Codex / ...)
     │  MCP over stdio (JSON-RPC)
     ▼
 server/godot_idle_mcp.py   ← Python 3 標準函式庫，零相依
-    │  TCP 127.0.0.1:6510，token 認證，一次呼叫一條連線
+    │  ├─ launch_game：啟動／關閉遊戲、收主控台輸出、多開
+    │  ├─ 截圖存檔與比對（純 Python PNG 解碼）
+    │  │  TCP 127.0.0.1，token 認證，一次呼叫一條連線
     ▼
 addons/godot_idle_mcp/bridge.gd  ← Godot autoload，只在 debug build 啟動
+addons/godot_idle_mcp/log_capture.gd ← 引擎錯誤／警告／print 擷取（Godot 4.5+ Logger）
     │
     ▼
-你的遊戲（可選實作 mcp_debug 介面）
+你的遊戲（可選實作 mcp_debug 介面：狀態、指令、離線收益）
 ```
 
 ## 安裝
@@ -28,92 +29,133 @@ addons/godot_idle_mcp/bridge.gd  ← Godot autoload，只在 debug build 啟動
 1. 把 `addons/godot_idle_mcp/` 整個資料夾複製到你的專案 `addons/` 底下。
 2. Godot 編輯器 → Project → Project Settings → Plugins → 啟用 **Godot Idle MCP Bridge**。啟用會自動把 bridge 加成 autoload（`GodotIdleMcpBridge`）。
    - 不想用 plugin 也可以：手動在 Autoload 分頁新增 `res://addons/godot_idle_mcp/bridge.gd`，名稱隨意。
-3. 設定 token（二選一，環境變數優先）：
-   - 環境變數：啟動 Godot 前設 `GODOT_IDLE_MCP_TOKEN=<一長串隨機字串>`
-   - 或 Project Settings 新增自訂設定 `godot_idle_mcp/token`（**不要把真 token commit 進公開 repo**）
-4. 用 debug 方式跑遊戲（編輯器 F5 即可）。看到主控台印 `[godot-idle-mcp] bridge listening on 127.0.0.1:6510` 就成功。沒設 token 時 bridge 會拒絕啟動並印警告；release build 永遠不啟動。
+3. Token：
+   - 用 `launch_game` 讓 MCP server 幫你開遊戲時，**不用設**，server 每次自動產生一組並傳給遊戲。
+   - 自己開遊戲（編輯器 F5）時：啟動前設環境變數 `GODOT_IDLE_MCP_TOKEN=<一長串隨機字串>`，或專案設定 `godot_idle_mcp/token`（**不要把真 token commit 進公開 repo**）。
+4. 用 debug 方式跑遊戲。主控台印 `[godot-idle-mcp] bridge listening on 127.0.0.1:6510` 就成功。沒 token 時 bridge 拒絕啟動；release build 永遠不啟動。
+5. （選用）圖片按鈕沒有文字時，可以 `set_meta("mcp_text", "背包")` 讓 agent 用字找得到；或在專案設定 `godot_idle_mcp/text_metas` 列出你專案已經在用的 meta 名稱（例如 `PackedStringArray("words")`）。沒有字的按鈕也會比對 `tooltip_text`。
 
 改 port：環境變數 `GODOT_IDLE_MCP_PORT` 或專案設定 `godot_idle_mcp/port`。
 
 ### 2. MCP client 端
 
-Claude Code（專案根目錄 `.mcp.json`）：
+Claude Code（專案根目錄 `.mcp.json`），讓 server 自己開遊戲：
 
 ```json
 {
   "mcpServers": {
-    "godot-idle": {
+    "godot": {
       "command": "python3",
       "args": ["/path/to/godot-idle-mcp/server/godot_idle_mcp.py"],
       "env": {
-        "GODOT_IDLE_MCP_TOKEN": "<跟遊戲端相同的 token>",
-        "GODOT_IDLE_MCP_PORT": "6510"
+        "GODOT_BIN": "/path/to/Godot_v4.7.1-stable_linux.x86_64",
+        "GODOT_PROJECT": "/path/to/your/game",
+        "GODOT_IDLE_MCP_ARTIFACTS": "/path/to/your/game/.mcp-artifacts"
       }
     }
   }
 }
 ```
 
+沒有螢幕的機器（CI、雲端）：加 `"GODOT_IDLE_MCP_WRAPPER": "xvfb-run -a -s '-screen 0 1920x1200x24'"`，必要時 `"GODOT_IDLE_MCP_GODOT_ARGS": "--rendering-driver opengl3"`。
+
+自己開遊戲（不用 launch_game）時改設 `GODOT_IDLE_MCP_TOKEN`（跟遊戲端相同）與 `GODOT_IDLE_MCP_PORT`；多個自己開的客戶端用 `GODOT_IDLE_MCP_INSTANCES="leader=6511,member=6512"`。
+
 Codex（`~/.codex/config.toml`）：
 
 ```toml
-[mcp_servers.godot-idle]
+[mcp_servers.godot]
 command = "python3"
 args = ["/path/to/godot-idle-mcp/server/godot_idle_mcp.py"]
-env = { GODOT_IDLE_MCP_TOKEN = "<跟遊戲端相同的 token>", GODOT_IDLE_MCP_PORT = "6510" }
+env = { GODOT_BIN = "/path/to/godot", GODOT_PROJECT = "/path/to/your/game" }
 ```
 
-需求：Python 3.9+，不需要 pip install 任何東西。
+需求：Python 3.9+，不需要 pip install 任何東西。Godot 4.5+（引擎錯誤擷取用到 4.5 的 `Logger`；4.0–4.4 其他工具照常可用）。
 
-## 工具清單（12 個）
+## 工具清單（26 個）
+
+**開關遊戲**
 
 | 工具 | 用途 |
 |---|---|
-| `ping` | 確認 bridge 活著 |
-| `game_info` | Godot 版本、目前場景、viewport 尺寸、FPS、time_scale |
-| `screenshot` | 擷取遊戲畫面（PNG）。tap/swipe 座標是 viewport 像素，先用 game_info 看尺寸 |
-| `tap(x, y)` | 點擊（同時送 touch 與 mouse 事件） |
-| `swipe(x1, y1, x2, y2, duration_ms)` | 拖曳／滑動 |
-| `key(name)` | 按鍵：enter/escape/space/方向鍵等或單一字母數字 |
-| `scene_tree(max_depth, max_nodes)` | 場景樹快照（有深度與節點數上限） |
-| `node_state(path, properties)` | 唯讀讀取指定節點的屬性（型別安全序列化） |
-| `set_time_scale(scale)` | `Engine.time_scale`，0.05–20，快轉 idle tick |
-| `idle_state` | 呼叫遊戲端 `mcp_debug` 節點的 `mcp_get_state()` |
-| `advance_offline(seconds)` | 呼叫 `mcp_advance_offline(seconds)` 模擬離線收益，最多 7 天 |
-| `recent_logs(limit)` | bridge 事件紀錄（連線、工具呼叫、錯誤） |
+| `launch_game(args, instance, resolution, clean_user_data, headless)` | 用 `GODOT_BIN` 開 `GODOT_PROJECT`，等 bridge 回應才返回。`args` 放在 `--` 後面（遊戲自己的參數，如 `--server=...`）。`instance` 可同時開多個（例如 leader / member 測組隊）。`clean_user_data` 用空的 `user://`，不會帶到上次記住的帳號、設定、存檔 |
+| `stop_game(instance)` | 關掉並回傳最後輸出 |
+| `game_output(instance, contains, since_line)` | 遊戲主控台輸出（含啟動時的錯誤、遊戲自己的 print） |
 
-故意不做的：`call_method`／任意程式碼執行。agent 能做的事就是上面這張表，加上你自己在遊戲端寫好的 `mcp_debug` 介面——權限邊界清楚，不用維護 allowlist。
+**看**
+
+| 工具 | 用途 |
+|---|---|
+| `game_info` | 版本、場景、viewport／視窗大小與縮放、FPS、暫停、焦點／游標下的控制項、專案的 Input Map 動作、autoload、遊戲提供的指令 |
+| `screenshot(region, max_width, save_as, full_resolution)` | 截圖。**圖片像素 = 點擊座標**，遊戲有縮放（手機版放大 2 倍等）時也一樣。`save_as` 存到 artifacts 資料夾 |
+| `screenshot_compare(baseline, threshold, max_changed_ratio, update_baseline)` | 視覺回歸：跟基準圖比，回報變動比例與範圍，存紅色標示的差異圖 |
+| `find_nodes(text_match, name, type, group, root, interactive_only)` | 照玩家看到的字（按鈕、標籤、輸入框提示字、tooltip）、名稱、型別找節點，回傳路徑、文字、範圍與中心座標。整棵樹都搜，包含 autoload 裡的 UI |
+| `scene_tree(root, visible_only)` / `node_state(path, properties)` | 場景樹與節點屬性（唯讀） |
+| `ui_audit(root)` | 檢查畫面上看得到的問題：字被框切掉、按鈕或輸入框跑出畫面、按鈕互相蓋住、大小為 0 的可點控制項 |
+| `game_state(key)` | 遊戲自己提供的狀態摘要（`mcp_get_state()`），`key` 取其中一項，如 `char.level` |
+| `engine_log(levels, contains, since_id)` | 遊戲內擷取的 SCRIPT ERROR、push_error、push_warning、print，附腳本位置 |
+
+**操作**
+
+| 工具 | 用途 |
+|---|---|
+| `click(text_match / path …)` | 照字或路徑找到就點中心，用真的滑鼠事件。藏起來、停用、在畫面外會直接報錯；點下去時游標下是別的控制項會警告（被蓋住、z-order、mouse_filter 問題） |
+| `tap(x, y)` / `swipe(...)` | 用座標點、拖。`touch=true` 改送觸控事件（手機 UI），`hold_ms` 長按 |
+| `type_text(text, text_match / path, clear, submit)` | 輸入任何文字（中文名字也可以）到指定欄位或目前焦點 |
+| `key(name, modifiers, hold_ms)` | 按鍵，可加 ctrl/shift/alt，可長按 |
+| `action(name, hold_ms)` | 按住專案 Input Map 的動作（例如 `move_left` 900 毫秒走路），輪詢 `Input.is_action_pressed` 的程式也吃得到 |
+| `wait_for(...)` | 等條件成立再繼續，不用猜要睡幾秒：節點出現／消失／可按、屬性等於某值或改變、場景切換、`game_state` 的某項等於某值或改變、引擎 log 出現某字，或單純等幾幀／幾毫秒。最多 120 秒 |
+| `game_command(name, args)` | 執行遊戲自己開放的除錯指令（`mcp_command()`），由遊戲決定有哪些 |
+| `set_time_scale(scale)` / `set_paused(paused)` | 快轉、慢放、暫停（bridge 暫停時照常回應） |
+| `idle_state` / `advance_offline(seconds)` | 放置遊戲用：狀態（同 `game_state`）、模擬離線收益，最多 7 天 |
+| `ping` / `recent_logs` | bridge 活著沒、bridge 自己的事件紀錄 |
+
+每次工具呼叫後，若遊戲裡出現新的引擎錯誤，回應最後會附一行「⚠ N new engine error(s)」，agent 不用另外去看主控台就知道剛剛那步把遊戲弄壞了。
+
+故意不做的：`call_method`、任意程式碼執行、讀寫遊戲裡的檔案。agent 能做的就是上面這張表，加上你在遊戲端寫好的 `mcp_debug` 介面——權限邊界清楚。
 
 ## 遊戲端介面：mcp_debug
 
-在主場景（或 autoload）放一個節點，加入 group `mcp_debug`，實作兩個方法。完整範例在 `examples/mcp_debug_example.gd`：
+在 autoload 或主場景放一個節點，加入 group `mcp_debug`，實作需要的方法（都可選）：
 
-```gdscript
-extends Node
+| 方法 | 給哪個工具 |
+|---|---|
+| `mcp_get_state() -> Dictionary` | `game_state`、`idle_state`、`wait_for(state_key=...)` |
+| `mcp_list_commands() -> Array` | `game_info.game_commands`（讓 agent 知道有哪些指令） |
+| `mcp_command(name, args) -> Variant` | `game_command`，可以是 coroutine（等伺服器回應再回傳）；回傳只有 `{"error": "..."}` 時當成失敗 |
+| `mcp_advance_offline(seconds) -> Dictionary` | `advance_offline` |
 
-func _ready() -> void:
-    add_to_group("mcp_debug")
+範例：
 
-func mcp_get_state() -> Dictionary:
-    return {
-        "save_version": SaveSystem.SAVE_VERSION,
-        "currencies": {"gold": Economy.gold, "gems": Economy.gems},
-        "income_per_second": Economy.income_per_second(),
-        "prestige_count": Economy.prestige_count,
-    }
+- `examples/rpg_mcp_debug_example.gd` — 畫面制／線上 RPG：目前畫面、登入、開著的視窗、金幣、同城玩家數；指令開視窗、送伺服器動作。
+- `examples/mcp_debug_example.gd` — 放置遊戲：貨幣、每秒收益、離線收益。
 
-func mcp_advance_offline(seconds: float) -> Dictionary:
-    var gained := Economy.apply_offline(seconds)  # 用你真正的離線計算
-    return {"gold_gained": gained}
+`mcp_get_state` 放「agent 要等的東西」最有用，例如 `screen`、`busy`（請求進行中）、`open_windows`。agent 就能寫 `wait_for(state_key="screen", equals="town")`，而不是猜要等幾秒。
+
+## 典型流程（agent 會這樣用）
+
+```text
+launch_game(args=["--server=http://127.0.0.1:18081"], resolution="1024x576", clean_user_data=true)
+wait_for(text_match="連線", exact=true)
+type_text(text_match="帳號", text="tester01")
+type_text(type="LineEdit", index=1, text="secret1")
+click(text_match="申請新帳號")
+wait_for(state_key="screen", equals="chars", timeout_ms=30000)
+click(text_match="建立角色")
+click(text_match="冷酷龍")                 # 圖片按鈕：比對 tooltip
+type_text(text_match="輸入名稱", text="測試龍")
+click(text_match="完成", exact=true)
+wait_for(state_key="screen", equals="town")
+action(name="move_right", hold_ms=1200)
+screenshot(save_as="town")                 # 圖片像素就是點擊座標
+ui_audit()                                 # 字被切掉、按鈕跑出畫面、互相蓋住
+engine_log(levels=["error","script"])
+launch_game(instance="member", ...)        # 第二個客戶端測多人
 ```
-
-沒實作也沒關係：`idle_state` / `advance_offline` 會明確回報未實作，其他工具照常可用。
-
-給焚訣煉丹爐／天使遠征的接法建議：把 `mcp_debug` 節點掛在主場景根節點底下，`mcp_get_state` 回傳貨幣、每秒收益、存檔版本、離線待領秒數；`mcp_advance_offline` 直接呼叫既有的離線收益計算，讓 agent 能驗證「離線 8 小時收益是否正確」而不必改系統時間。
 
 ## 安全
 
-localhost only、token 必填、debug build only、無 eval、參數雙邊驗證、訊息大小與連線時間上限。威脅模型與使用規則見 [SECURITY.md](SECURITY.md)。**不要在 release build 啟用，不要把 port 對外開。**
+localhost only、token 必填、debug build only、無 eval、參數雙邊驗證、訊息大小與連線時間上限。`launch_game` 只會開設定好的 `GODOT_BIN` 與 `GODOT_PROJECT`，agent 給的參數一律放在 `--` 之後（只有遊戲讀得到）。截圖只寫進 artifacts 資料夾，檔名不能含路徑。威脅模型與使用規則見 [SECURITY.md](SECURITY.md)。**不要在 release build 啟用，不要把 port 對外開。**
 
 ## 測試
 
@@ -121,17 +163,24 @@ localhost only、token 必填、debug build only、無 eval、參數雙邊驗證
 python3 -m unittest discover -s tests -v
 ```
 
-14 個測試，含 mock bridge 的 MCP 全流程（initialize / tools/list / tools/call）、token 錯誤、參數驗證、bridge 未連線錯誤訊息、stdio 端到端。
+- `tests/test_server.py`：mock bridge 的 MCP 全流程、參數驗證（驗證失敗不會送到遊戲）、新錯誤提示、多 instance、用假的 Godot 測 `launch_game`／`game_output`／`stop_game`、PNG 解碼與比對。
+- `tests/test_godot_live.py`：**真的 Godot**。設 `GODOT_BIN` 才跑（沒螢幕再加 `GODOT_IDLE_MCP_WRAPPER` 用 xvfb）。會開 `tests/fixture_project/` 這個小遊戲，測照字點擊、圖片按鈕、被蓋住的按鈕警告、畫面外按鈕、中文輸入、按住動作走路、等待條件與逾時、暫停時 bridge 仍回應、引擎錯誤提示與位置、UI 檢查、非同步遊戲指令、截圖與比對、內容放大 2 倍時座標仍一致。
 
-## 限制與未驗證項
+```bash
+GODOT_BIN=/path/to/godot \
+GODOT_IDLE_MCP_WRAPPER="xvfb-run -a -s '-screen 0 1280x800x24'" \
+GODOT_IDLE_MCP_GODOT_ARGS="--rendering-driver opengl3" \
+python3 -m unittest tests.test_godot_live -v
+```
 
-- **GDScript bridge 尚未在真實 Godot 引擎實測**（開發環境沒有 Godot binary）：已做人工審查，API 用法依 Godot 4.7 文件。第一次在你的專案跑起來後，請先驗 `ping` → `screenshot` → `tap` 三步。
-- `recent_logs` 只記錄 bridge 自己的事件（連線、工具呼叫、錯誤）與遊戲主動呼叫 `log_event()` 的訊息，**不擷取引擎的 error/warning 輸出**。要看 SCRIPT ERROR 仍需看 Godot 主控台，或之後用 `OS.add_logger` 補上。
-- 座標是 viewport 像素。若專案用 stretch（例如直式 1080×1920 + canvas_items），截圖尺寸就是 viewport 尺寸，座標對得上；若視窗被縮放，座標仍以 viewport 為準，不受視窗大小影響。
-- `set_time_scale` 影響的是遊戲內時間；用真實時間戳算的離線收益不受影響，那條路徑請用 `advance_offline`。
-- 一次呼叫一條 TCP 連線，簡單但不適合高頻輪詢；agent 除錯的節奏用綽綽有餘。
+## 限制
+
+- 自己畫的 UI（一個控制項用 `_draw` 畫出整排按鈕、用 `gui_input` 判斷點哪裡）`find_nodes` 找不到個別按鈕；agent 要看截圖用 `tap(x, y)`。能的話把每個按鈕做成獨立 Control，或加 `mcp_text` meta。
+- `wait_for(changed=true)` 跟呼叫當下的值比；如果動作在呼叫前就完成了，請改用 `equals`。
 - swipe 的拖曳事件是合成的；若你的 UI 用 `gui_input` 判斷手勢，可能需要實測確認行為一致。
+- 一次呼叫一條 TCP 連線，簡單但不適合高頻輪詢；要等東西請用 `wait_for`（在遊戲裡每幀檢查）。
+- `set_time_scale` 影響遊戲內時間；用真實時間戳算的離線收益請用 `advance_offline`。
 
 ## 版本
 
-0.1.0，MIT License。變更紀錄見 [CHANGELOG.md](CHANGELOG.md)。
+0.2.0，MIT License。變更紀錄見 [CHANGELOG.md](CHANGELOG.md)。
