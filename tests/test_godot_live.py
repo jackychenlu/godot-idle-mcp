@@ -148,13 +148,17 @@ class LiveBridgeTest(unittest.TestCase):
     def test_clipped_nodes_and_text(self):
         below = self.data("find_nodes", {"text_match": "在下面"})["nodes"][0]
         self.assertEqual(below.get("clipped"), "hidden")
-        self.assertIn("scrolled out of view", self.data("click", {"text_match": "在下面"}, ok=False))
         audit = self.data("ui_audit")
         kinds = {(i["kind"], i["path"].rsplit("/", 1)[-1]) for i in audit["issues"]}
         self.assertIn(("text_clipped", "LongLine"), kinds)
+        # a click scrolls the list to it first
+        self.data("click", {"text_match": "在下面"})
+        self.data("wait_for", {"text_match": "按到清單下面", "timeout_ms": 2000})
+        self.assertNotEqual(self.data("find_nodes", {"text_match": "在下面"})["nodes"][0].get("clipped"), "hidden")
         nested = self.data("find_nodes", {"text_match": "藏在面板下"})["nodes"][0]
         self.assertEqual(nested.get("clipped"), "hidden")
-        self.assertIn("scrolled out of view", self.data("click", {"text_match": "藏在面板下"}, ok=False))
+        # scrolling its own list does not bring it out from under the clipping panel
+        self.assertIn("cut off", self.data("click", {"text_match": "藏在面板下"}, ok=False))
 
     def test_zoomed_region(self):
         out = self.call("screenshot", {"region": [400, 120, 140, 26], "scale": 3})

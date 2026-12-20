@@ -975,7 +975,22 @@ func _click(params: Dictionary) -> Dictionary:
 		center = _screen_rect(c).get_center()
 		var clip := _clip_rect(c)
 		if clip.size.x > 0 and not clip.has_point(center):
-			return _fail("'%s' is scrolled out of view (or cut off) by %s; scroll its list first." % [c.get_path(), _rect_list(clip)])
+			# scrolled out of its list: scroll the lists it is in (innermost first) so it sits in their middle,
+			# as a player would (clear of a scroll bar, which ensure_control_visible may leave it under)
+			var p := c.get_parent()
+			while p != null:
+				if p is ScrollContainer:
+					var sc := p as ScrollContainer
+					var off := c.get_global_rect().get_center() - sc.get_global_rect().get_center()
+					sc.scroll_vertical += int(off.y)
+					sc.scroll_horizontal += int(off.x)
+				p = p.get_parent()
+			await get_tree().process_frame
+			await get_tree().process_frame
+			center = _screen_rect(c).get_center()
+			clip = _clip_rect(c)
+		if clip.size.x > 0 and not clip.has_point(center):
+			return _fail("'%s' is cut off by %s (not in a list that can scroll to it)." % [c.get_path(), _rect_list(clip)])
 	elif node is Node2D:
 		center = _node2d_pos(node as Node2D)
 	else:

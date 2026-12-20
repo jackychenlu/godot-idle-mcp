@@ -4,6 +4,8 @@
 
 - Password fields (LineEdit.secret) never echo what was typed: find_nodes,
   type_text's text_now and snapshots show • per character.
+- click (and tap on a target) scrolls the lists a control is in to bring it
+  into view, instead of failing with "scroll its list first".
 - tap on a target (path, text_match… or a hotspot) instead of x/y: a touch
   click on it, the same as click(..., touch=true).
 - launch_game `background`: the window opens far off-screen so it does not

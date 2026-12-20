@@ -116,6 +116,7 @@ func _ready() -> void:
 	var below := Button.new()
 	below.name = "Below"
 	below.text = "在下面"
+	below.pressed.connect(func() -> void: status.text = "按到清單下面")
 	rows.add_child(below)
 	# a list inside a clipping panel: the button fits the list but not the panel
 	var outer := Panel.new()
