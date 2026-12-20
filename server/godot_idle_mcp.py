@@ -33,6 +33,8 @@ from __future__ import annotations
 
 import atexit
 import base64
+import hmac
+import hashlib
 import collections
 import json
 import os
@@ -50,7 +52,7 @@ import time
 import zlib
 from typing import Any, Callable, Optional
 
-VERSION = "0.3.1"
+VERSION = "0.4.0"
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 SUPPORTED_PROTOCOL_VERSIONS = {"2024-11-05", "2025-03-26", "2025-06-18"}
 
@@ -82,7 +84,49 @@ RESOLUTION_RE = re.compile(r"^\d{2,5}x\d{2,5}$")
 
 
 class ToolError(Exception):
-    """An error that should be returned to the agent as a tool result."""
+    """An error that should be returned to the agent as a tool result.
+
+    code is one of ERROR_CODES (listed in the README) so an agent can branch on
+    it without parsing the message; next optionally names the tool to try."""
+
+    def __init__(self, message: str, code: str = "BAD_REQUEST", next_tool: Optional[dict] = None):
+        super().__init__(message)
+        self.code = code if code in ERROR_CODES else "BRIDGE_ERROR"
+        self.next_tool = next_tool
+
+
+ERROR_CODES = {
+    # request / setup
+    "BAD_REQUEST", "UNKNOWN_TOOL", "UNKNOWN_METHOD", "NOT_CONFIGURED", "INSTANCE_NOT_FOUND",
+    "FILE_NOT_FOUND", "BAD_IMAGE",
+    # connection to the game
+    "CONNECTION_FAILED", "BRIDGE_TIMEOUT", "AUTH_FAILED", "BRIDGE_UNVERIFIED", "GAME_EXITED",
+    # what the game found
+    "NODE_NOT_FOUND", "ITEM_NOT_FOUND", "WRONG_TYPE", "NOT_VISIBLE", "DISABLED", "OUT_OF_VIEW",
+    "NO_FOCUS", "UNKNOWN_INPUT", "TIMEOUT", "RENDER_FAILED", "NOT_IMPLEMENTED", "UNSUPPORTED", "GAME_ERROR",
+    # an older bridge that sends no code
+    "BRIDGE_ERROR",
+}
+
+# the tool that usually helps next, by error code
+NEXT_TOOL = {
+    "NODE_NOT_FOUND": {"tool": "find_nodes", "why": "see which nodes and texts exist right now"},
+    "ITEM_NOT_FOUND": {"tool": "find_nodes", "why": "see the control and its entries"},
+    "NO_FOCUS": {"tool": "find_nodes", "why": "pick the field by path or text_match"},
+    "NOT_VISIBLE": {"tool": "wait_for", "why": "wait until it shows (state='visible')"},
+    "DISABLED": {"tool": "wait_for", "why": "wait until it can be used (state='enabled')"},
+    "OUT_OF_VIEW": {"tool": "screenshot", "why": "see where it is on screen"},
+    "UNKNOWN_INPUT": {"tool": "game_info", "why": "it lists the project's Input Map actions"},
+    "TIMEOUT": {"tool": "engine_log", "why": "check whether the game hit an error"},
+    "CONNECTION_FAILED": {"tool": "launch_game", "why": "start the game with the bridge"},
+    "BRIDGE_TIMEOUT": {"tool": "game_output", "why": "the game may be frozen; read its console output"},
+    "GAME_EXITED": {"tool": "game_output", "why": "read the end of the game's console output"},
+    "INSTANCE_NOT_FOUND": {"tool": "launch_game", "why": "start that instance"},
+}
+
+HELLO_PREFIX = "godot-idle-mcp/bridge:"
+# (host, port, token) the server has seen prove the token with hello; cleared when a call fails
+_VERIFIED: set = set()
 
 
 # --------------------------------------------------------------------------
@@ -113,11 +157,52 @@ class BridgeClient:
                 "GODOT_IDLE_MCP_TOKEN is not set for the MCP server. "
                 "Set the same token in the MCP client config (env) and in the "
                 "game's environment / project settings, then restart both. "
-                "Or let the server start the game with launch_game.")
+                "Or let the server start the game with launch_game.", "NOT_CONFIGURED")
+        key = (self.host, self.port, self.token)
+        try:
+            if key not in _VERIFIED:
+                self.verify(timeout)
+                _VERIFIED.add(key)
+            response = self._exchange({"token": self.token, "method": method, "params": params}, timeout)
+        except ToolError as exc:
+            if exc.code in ("CONNECTION_FAILED", "BRIDGE_TIMEOUT", "BRIDGE_UNVERIFIED"):
+                _VERIFIED.discard(key)  # the game may be gone; prove it again before the next token
+            raise
+        errors_total = response.get("errors_total")
+        if isinstance(errors_total, int) and not isinstance(errors_total, bool):
+            self.last_errors_total = errors_total
+        if not response.get("ok", False):
+            raise ToolError(str(response.get("error", "Unknown bridge error.")),
+                            str(response.get("code", "BRIDGE_ERROR")))
+        return response.get("result")
+
+    def verify(self, timeout: Optional[float] = None) -> None:
+        """Check, without sending the token, that whatever listens on the port knows it.
+
+        The bridge answers hello with HMAC-SHA256(token, prefix + nonce). A program
+        that took the port first (before the game, or after it exited) cannot, so
+        it never receives the token."""
+        nonce = secrets.token_hex(16)
+        response = self._exchange({"method": "hello", "nonce": nonce}, timeout)
+        result = response.get("result") if response.get("ok") else None
+        proof = result.get("proof") if isinstance(result, dict) else None
+        if not isinstance(proof, str):
+            raise ToolError(
+                f"The program on {self.host}:{self.port} did not answer the hello check, so the "
+                "token was not sent. Either the game's bridge is older than 0.4.0 (update "
+                "addons/godot_idle_mcp from this repository) or another program is using the port.",
+                "BRIDGE_UNVERIFIED")
+        expected = hmac.new(self.token.encode("utf-8"), (HELLO_PREFIX + nonce).encode("utf-8"),
+                            hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(proof.lower(), expected):
+            raise ToolError(
+                f"The program on {self.host}:{self.port} could not prove it knows the token, so the "
+                "token was not sent. Either GODOT_IDLE_MCP_TOKEN differs between the MCP server and "
+                "the game, or another program is using the port.", "BRIDGE_UNVERIFIED")
+
+    def _exchange(self, payload: dict[str, Any], timeout: Optional[float]) -> dict:
         wait = self.timeout if timeout is None else timeout
-        request = json.dumps(
-            {"token": self.token, "method": method, "params": params}
-        ).encode("utf-8") + b"\n"
+        request = json.dumps(payload).encode("utf-8") + b"\n"
         try:
             with socket.create_connection((self.host, self.port), timeout=wait) as sock:
                 sock.settimeout(wait)
@@ -129,34 +214,31 @@ class BridgeClient:
                         break
                     buf.extend(chunk)
                     if len(buf) > MAX_RESPONSE_BYTES:
-                        raise ToolError("Bridge response exceeded the 32 MiB safety limit.")
+                        raise ToolError("Bridge response exceeded the 32 MiB safety limit.", "CONNECTION_FAILED")
         except ConnectionRefusedError:
             raise ToolError(
                 f"Could not connect to the Godot bridge at {self.host}:{self.port}. "
                 "Is the game running in a debug build with the godot_idle_mcp "
                 "autoload enabled and GODOT_IDLE_MCP_TOKEN set? (launch_game can "
-                "start it for you.)") from None
+                "start it for you.)", "CONNECTION_FAILED") from None
         except socket.timeout:
             raise ToolError(
                 f"Timed out after {wait:.0f}s waiting for the Godot bridge at "
                 f"{self.host}:{self.port}. The game may be frozen or busy; check "
-                "game_output / engine_log.") from None
+                "game_output / engine_log.", "BRIDGE_TIMEOUT") from None
         except OSError as exc:
-            raise ToolError(f"Bridge connection failed: {exc}") from None
+            raise ToolError(f"Bridge connection failed: {exc}", "CONNECTION_FAILED") from None
 
         line = bytes(buf).split(b"\n", 1)[0]
         if not line:
-            raise ToolError("Bridge closed the connection without responding.")
+            raise ToolError("Bridge closed the connection without responding.", "CONNECTION_FAILED")
         try:
             response = json.loads(line.decode("utf-8"))
         except (ValueError, UnicodeDecodeError):
-            raise ToolError("Bridge returned a non-JSON response.") from None
-        errors_total = response.get("errors_total")
-        if isinstance(errors_total, int) and not isinstance(errors_total, bool):
-            self.last_errors_total = errors_total
-        if not response.get("ok", False):
-            raise ToolError(str(response.get("error", "Unknown bridge error.")))
-        return response.get("result")
+            raise ToolError("Bridge returned a non-JSON response.", "CONNECTION_FAILED") from None
+        if not isinstance(response, dict):
+            raise ToolError("Bridge returned a non-JSON response.", "CONNECTION_FAILED")
+        return response
 
 
 # --------------------------------------------------------------------------
@@ -166,7 +248,7 @@ class BridgeClient:
 def png_decode(data: bytes) -> tuple[int, int, bytearray]:
     """Decode an 8-bit grey/RGB/RGBA, non-interlaced PNG into RGBA bytes."""
     if data[:8] != b"\x89PNG\r\n\x1a\n":
-        raise ToolError("Not a PNG file.")
+        raise ToolError("Not a PNG file.", "BAD_IMAGE")
     pos = 8
     width = height = 0
     bit_depth = color_type = interlace = -1
@@ -185,16 +267,16 @@ def png_decode(data: bytes) -> tuple[int, int, bytearray]:
     if bit_depth != 8 or channels is None or interlace != 0:
         raise ToolError(
             f"Unsupported PNG (bit depth {bit_depth}, color type {color_type}, "
-            f"interlace {interlace}); expected 8-bit RGB/RGBA as Godot saves them.")
+            f"interlace {interlace}); expected 8-bit RGB/RGBA as Godot saves them.", "BAD_IMAGE")
     if width * height > 40_000_000:
-        raise ToolError("PNG too large to compare.")
+        raise ToolError("PNG too large to compare.", "BAD_IMAGE")
     try:
         raw = zlib.decompress(bytes(idat))
     except zlib.error:
-        raise ToolError("Corrupt PNG data.") from None
+        raise ToolError("Corrupt PNG data.", "BAD_IMAGE") from None
     stride = width * channels
     if len(raw) < height * (stride + 1):
-        raise ToolError("Truncated PNG data.")
+        raise ToolError("Truncated PNG data.", "BAD_IMAGE")
     out = bytearray(width * height * 4)
     prev = bytearray(stride)
     i = 0
@@ -222,7 +304,7 @@ def png_decode(data: bytes) -> tuple[int, int, bytearray]:
                 pred = a if pa <= pb and pa <= pc else (b if pb <= pc else c)
                 line[x] = (line[x] + pred) & 255
         elif ftype != 0:
-            raise ToolError(f"Corrupt PNG (filter {ftype}).")
+            raise ToolError(f"Corrupt PNG (filter {ftype}).", "BAD_IMAGE")
         prev = line
         o = y * width * 4
         if channels == 4:
@@ -610,7 +692,7 @@ def validate(tool: str, params: dict[str, Any]) -> dict[str, Any]:
         if contains:
             p["contains"] = contains
     else:
-        raise ToolError(f"Unknown tool '{tool}'. Call tools/list to see available tools.")
+        raise ToolError(f"Unknown tool '{tool}'. Call tools/list to see available tools.", "UNKNOWN_TOOL")
     return p
 
 
@@ -833,6 +915,20 @@ def _tool_text(text: str, is_error: bool = False) -> dict:
     return {"content": [{"type": "text", "text": text}], "isError": is_error}
 
 
+def _tool_error(code: str, message: str, note: str = "", next_tool: Optional[dict] = None) -> dict:
+    """An error result: the text starts with the code; structuredContent carries code,
+    message and the suggested next tool for clients that read it."""
+    nxt = next_tool or NEXT_TOOL.get(code)
+    text = f"{code}: {message}"
+    if nxt:
+        text += f"\nNext: {nxt['tool']} ({nxt['why']})."
+    error: dict[str, Any] = {"code": code, "message": message}
+    if nxt:
+        error["next"] = nxt
+    return {"content": [{"type": "text", "text": text + note}], "isError": True,
+            "structuredContent": {"error": error}}
+
+
 def _json(data: Any) -> str:
     # compact: node lists and trees are read by a model, not a person
     return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
@@ -847,7 +943,7 @@ def _error(msg_id: Any, code: int, message: str) -> dict:
             "error": {"code": code, "message": message}}
 
 
-CONNECTION_FAILURES = ("Could not connect", "closed the connection", "waiting for the Godot bridge", "connection failed")
+CONNECTION_FAILURES = ("CONNECTION_FAILED", "BRIDGE_TIMEOUT")
 AUDIO_NOISE_RE = re.compile(r"^ALSA lib |drivers/(alsa|pulseaudio)/|All audio drivers failed|at: initialize \(servers/audio/")
 CPP_FRAME_RE = re.compile(r"^\[\d+\] (?!.*res://)")  # C++ frames; GDScript frames name res://
 
@@ -934,7 +1030,7 @@ class Server:
         if instance not in self.ports:
             raise ToolError(
                 f"Unknown instance '{instance}'. Known: {sorted(set(self.ports) | set(self.games))}. "
-                "Start it with launch_game(instance=...) or list it in GODOT_IDLE_MCP_INSTANCES.")
+                "Start it with launch_game(instance=...) or list it in GODOT_IDLE_MCP_INSTANCES.", "INSTANCE_NOT_FOUND")
         return BridgeClient(self.host, self.ports[instance], self.token)
 
     def _error_note(self, instance: str, client: Optional[BridgeClient]) -> str:
@@ -984,7 +1080,7 @@ class Server:
     def _read(self, name: str) -> bytes:
         path = self.artifact_path(name)
         if not os.path.isfile(path):
-            raise ToolError(f"No file '{name}.png' in the artifacts folder ({self.artifacts}).")
+            raise ToolError(f"No file '{name}.png' in the artifacts folder ({self.artifacts}).", "FILE_NOT_FOUND")
         with open(path, "rb") as fh:
             return fh.read()
 
@@ -992,9 +1088,9 @@ class Server:
 
     def call_tool(self, name: str, arguments: dict) -> dict:
         if name not in TOOL_NAMES:
-            return _tool_text(f"Unknown tool '{name}'. Available: {sorted(TOOL_NAMES)}", is_error=True)
+            return _tool_error("UNKNOWN_TOOL", f"Unknown tool '{name}'. Available: {sorted(TOOL_NAMES)}")
         if not isinstance(arguments, dict):
-            return _tool_text("Tool arguments must be a JSON object.", is_error=True)
+            return _tool_error("BAD_REQUEST", "Tool arguments must be a JSON object.")
         client: Optional[BridgeClient] = None
         instance = "default"
         try:
@@ -1010,11 +1106,10 @@ class Server:
             method = "game_state" if name == "idle_state" else name
             result = client.call(method, params, timeout=self._timeout(name, params))
         except ToolError as exc:
-            message = str(exc)
-            gone = self._exit_note(instance, wait=any(k in message for k in CONNECTION_FAILURES))
+            gone = self._exit_note(instance, wait=exc.code in CONNECTION_FAILURES)
             if gone:
-                return _tool_text(gone, is_error=True)
-            return _tool_text(message + self._error_note(instance, client), is_error=True)
+                return _tool_error("GAME_EXITED", gone)
+            return _tool_error(exc.code, str(exc), self._error_note(instance, client), exc.next_tool)
         note = self._error_note(instance, client)
         if name == "screenshot" and isinstance(result, dict) and result.get("png_base64"):
             return self._screenshot_result(arguments, result, note)
@@ -1108,7 +1203,7 @@ class Server:
     def _tool_launch_game(self, instance: str, arguments: dict) -> dict:
         project = self.env.get("GODOT_PROJECT", "")
         if not project or not os.path.isfile(os.path.join(project, "project.godot")):
-            raise ToolError("Set GODOT_PROJECT (a folder with project.godot) in the MCP server's env to use launch_game.")
+            raise ToolError("Set GODOT_PROJECT (a folder with project.godot) in the MCP server's env to use launch_game.", "NOT_CONFIGURED")
         args = arguments.get("args", [])
         if (not isinstance(args, list) or len(args) > MAX_LAUNCH_ARGS
                 or not all(isinstance(a, str) and 0 < len(a) <= 300 and "\x00" not in a for a in args)):
@@ -1151,7 +1246,7 @@ class Server:
             proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                     stderr=subprocess.STDOUT, env=child_env, start_new_session=True)
         except OSError as exc:
-            raise ToolError(f"Could not start Godot ({command[0]}): {exc}") from None
+            raise ToolError(f"Could not start Godot ({command[0]}): {exc}", "NOT_CONFIGURED") from None
         game = GameProcess(proc, port, token, command)
         self.games[instance] = game
         self.ports[instance] = port
@@ -1165,11 +1260,16 @@ class Server:
                 tail = game.output(limit=40)
                 del self.games[instance]
                 raise ToolError(f"Godot exited with code {proc.poll()} before the bridge answered. "
-                                "Last output:\n" + "\n".join(l["text"] for l in tail["lines"]))
+                                "Last output:\n" + "\n".join(l["text"] for l in tail["lines"]), "GAME_EXITED")
             try:
                 info = client.call("game_info", {})
                 break
-            except ToolError:
+            except ToolError as exc:
+                if exc.code == "BRIDGE_UNVERIFIED":
+                    # something else answers on the game's port: stop here, the token was not sent
+                    game.stop()
+                    del self.games[instance]
+                    raise
                 time.sleep(0.3)
         out: dict[str, Any] = {"instance": instance, "port": port, "pid": proc.pid,
                                "command": " ".join(shlex.quote(c) for c in command), "ready": info is not None}
@@ -1201,7 +1301,7 @@ class Server:
         game = self.games.get(instance)
         if game is None:
             raise ToolError(f"No game started with launch_game as instance '{instance}'. "
-                            f"Started: {sorted(self.games)}")
+                            f"Started: {sorted(self.games)}", "INSTANCE_NOT_FOUND")
         return game
 
     def _tool_stop_game(self, instance: str, arguments: dict) -> dict:

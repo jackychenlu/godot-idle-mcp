@@ -214,6 +214,28 @@ class LiveBridgeTest(unittest.TestCase):
         finally:
             self.data("game_command", {"name": "zoom", "args": {"factor": 1.0}})
 
+    def test_error_codes_from_the_bridge(self):
+        cases = [("click", {"text_match": "沒有這個字"}, "NODE_NOT_FOUND"),
+                 ("node_state", {"path": "/root/NoSuchNode"}, "NODE_NOT_FOUND"),
+                 ("action", {"name": "no_such_action"}, "UNKNOWN_INPUT"),
+                 ("wait_for", {"text_match": "永遠不會出現", "timeout_ms": 200}, "TIMEOUT")]
+        for name, args, code in cases:
+            with self.subTest(tool=name):
+                out = self.call(name, args, ok=False)
+                self.assertTrue(out["isError"])
+                self.assertEqual(out["structuredContent"]["error"]["code"], code, out["content"][-1]["text"])
+
+    def test_bridge_proves_the_token(self):
+        game = self.server.games["default"]
+        good = mcp.BridgeClient("127.0.0.1", game.port, game.token)
+        good.verify()  # raises if the real bridge cannot prove the token
+        with self.assertRaises(mcp.ToolError) as caught:
+            mcp.BridgeClient("127.0.0.1", game.port, "not-the-token").verify()
+        self.assertEqual(caught.exception.code, "BRIDGE_UNVERIFIED")
+        bad_nonce = good._exchange({"method": "hello", "nonce": "xyz"}, None)
+        self.assertFalse(bad_nonce["ok"])
+        self.assertEqual(bad_nonce["code"], "BAD_REQUEST")
+
     def test_game_output_has_bridge_line(self):
         out = self.data("game_output", {"contains": "bridge listening"})
         self.assertTrue(out["lines"])

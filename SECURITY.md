@@ -14,6 +14,19 @@ debug build, with a secret token**.
   nothing in release builds, even if the addon is left in the project.
 - **Localhost only.** The TCP server binds `127.0.0.1`. There is no option
   to bind another interface.
+- **The token goes only to a listener that proves it.** Before the server
+  sends the token to a port, it sends `hello` with a random 32-hex-character
+  nonce and no token. The bridge answers with
+  HMAC-SHA256(token, "godot-idle-mcp/bridge:" + nonce); the server compares
+  it in constant time. A program that took the port first (before the game
+  started listening, or after it exited) cannot answer, so it never receives
+  the token; launch_game then stops the game and reports BRIDGE_UNVERIFIED.
+  The check runs once per port and token, and again after any connection
+  failure. Remaining gap: if the game exits and another program takes the
+  port between two calls without a connection failure in between, the next
+  call can still reach it. With launch_game the token is per launch, so it
+  is then a spent token; a token you set yourself lives longer, so rotate it
+  if that matters to you.
 - **Token required.** Without `GODOT_IDLE_MCP_TOKEN` (env) or the
   `godot_idle_mcp/token` project setting, the bridge refuses to start.
   Tokens are compared in constant time. Use a long random value; do not

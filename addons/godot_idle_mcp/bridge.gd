@@ -4,9 +4,16 @@ extends Node
 ## Listens on 127.0.0.1 for one newline-delimited JSON request per TCP
 ## connection: {"token": "...", "method": "...", "params": {...}}
 ## Responds with {"ok": true, "result": ..., "errors_total": n} or
-## {"ok": false, "error": "...", "errors_total": n}. errors_total is the
-## number of engine errors captured so far, so the server can tell the agent
-## when a tool call caused new SCRIPT ERRORs.
+## {"ok": false, "error": "...", "code": "NODE_NOT_FOUND", "errors_total": n}.
+## errors_total is the number of engine errors captured so far, so the server
+## can tell the agent when a tool call caused new SCRIPT ERRORs. code is one
+## of the fixed error codes listed in the README.
+##
+## Handshake: before the server sends the token to a port it first sends
+## {"method": "hello", "nonce": "<hex>"} with no token. The bridge answers with
+## HMAC-SHA256(token, "godot-idle-mcp/bridge:" + nonce), which proves it knows
+## the token without revealing it, so a program that grabbed the port first
+## never receives the token.
 ##
 ## Safety: refuses to start in non-debug builds, refuses to start without a
 ## token, binds localhost only, no eval / arbitrary code execution, request
@@ -21,7 +28,8 @@ extends Node
 ## its content (stretch modes, Window.content_scale_factor) the bridge maps
 ## them to window pixels before injecting input.
 
-const BRIDGE_VERSION := "0.3.1"
+const BRIDGE_VERSION := "0.4.0"
+const HELLO_PREFIX := "godot-idle-mcp/bridge:"
 const MAX_REQUEST_BYTES := 65536
 const CONNECTION_DEADLINE_MS := 10000
 const MAX_LOG_ENTRIES := 200
@@ -128,7 +136,7 @@ func _process(_delta: float) -> void:
 				buffer.append_array(data[1])
 				entry["buffer"] = buffer
 				if buffer.size() > MAX_REQUEST_BYTES:
-					_respond(peer, {"ok": false, "error": "Request too large."})
+					_respond(peer, {"ok": false, "error": "Request too large.", "code": "BAD_REQUEST"})
 					_peers.remove_at(i)
 					continue
 				var newline := buffer.find(10)  # '\n'
@@ -141,12 +149,15 @@ func _process(_delta: float) -> void:
 func _handle_request(peer: StreamPeerTCP, line: String) -> void:
 	var parsed: Variant = JSON.parse_string(line)
 	if typeof(parsed) != TYPE_DICTIONARY:
-		_respond(peer, {"ok": false, "error": "Request must be a JSON object."})
+		_respond(peer, {"ok": false, "error": "Request must be a JSON object.", "code": "BAD_REQUEST"})
 		return
 	var request: Dictionary = parsed
+	if str(request.get("method", "")) == "hello" and not request.has("token"):
+		_respond(peer, _hello(str(request.get("nonce", ""))))
+		return
 	if not _constant_time_equals(str(request.get("token", "")), _token):
 		_log("rejected request with bad token")
-		_respond(peer, {"ok": false, "error": "Invalid token. Check GODOT_IDLE_MCP_TOKEN matches on both sides."})
+		_respond(peer, {"ok": false, "error": "Invalid token. Check GODOT_IDLE_MCP_TOKEN matches on both sides.", "code": "AUTH_FAILED"})
 		return
 	var method := str(request.get("method", ""))
 	var params: Dictionary = request.get("params", {}) if typeof(request.get("params", {})) == TYPE_DICTIONARY else {}
@@ -154,6 +165,16 @@ func _handle_request(peer: StreamPeerTCP, line: String) -> void:
 	var outcome: Dictionary = await _dispatch(method, params)
 	outcome["errors_total"] = _engine_log.error_count() if _engine_log != null else -1
 	_respond(peer, outcome)
+
+
+## Proof that this bridge knows the token, for a nonce the server picked.
+## Answers no tool call and reveals nothing about the token itself.
+func _hello(nonce: String) -> Dictionary:
+	if nonce.length() < 32 or nonce.length() > 128 or not nonce.is_valid_hex_number(false):
+		return {"ok": false, "error": "hello needs a hex nonce of 32-128 characters.", "code": "BAD_REQUEST"}
+	var proof := Crypto.new().hmac_digest(HashingContext.HASH_SHA256, _token.to_utf8_buffer(),
+		(HELLO_PREFIX + nonce).to_utf8_buffer())
+	return {"ok": true, "result": {"proof": proof.hex_encode(), "bridge_version": BRIDGE_VERSION}}
 
 
 func _respond(peer: StreamPeerTCP, payload: Dictionary) -> void:
@@ -190,9 +211,14 @@ func _ok(result: Variant) -> Dictionary:
 	return {"ok": true, "result": result}
 
 
-func _fail(message: String) -> Dictionary:
-	_log("error: " + message)
-	return {"ok": false, "error": message}
+func _fail(message: String, code: String = "BAD_REQUEST") -> Dictionary:
+	_log("error: [%s] %s" % [code, message])
+	return {"ok": false, "error": message, "code": code}
+
+
+## _fail for an {"error": ..., "code": ...} dictionary from a helper.
+func _fail_from(info: Dictionary) -> Dictionary:
+	return _fail(str(info["error"]), str(info.get("code", "BAD_REQUEST")))
 
 
 func _dispatch(method: String, params: Dictionary) -> Dictionary:
@@ -226,7 +252,7 @@ func _dispatch(method: String, params: Dictionary) -> Dictionary:
 		"scene_tree":
 			var tree := _scene_tree(params)
 			if tree.has("error"):
-				return _fail(str(tree["error"]))
+				return _fail_from(tree)
 			return _ok(tree)
 		"node_state":
 			return _node_state(str(params.get("path", "")), params.get("properties", []))
@@ -251,7 +277,7 @@ func _dispatch(method: String, params: Dictionary) -> Dictionary:
 		"engine_log":
 			return _engine_log_read(params)
 		_:
-			return _fail("Unknown method '%s'." % method)
+			return _fail("Unknown method '%s'." % method, "UNKNOWN_METHOD")
 
 
 # ------------------------------------------------------------------ info
@@ -333,7 +359,7 @@ func _screenshot(params: Dictionary) -> Dictionary:
 	await RenderingServer.frame_post_draw
 	var image := get_viewport().get_texture().get_image()
 	if image == null or image.is_empty():
-		return _fail("Screenshot failed: viewport image is empty (headless display? run with a renderer, e.g. under xvfb-run).")
+		return _fail("Screenshot failed: viewport image is empty (headless display? run with a renderer, e.g. under xvfb-run).", "RENDER_FAILED")
 	var native := Vector2i(image.get_width(), image.get_height())
 	var view := get_viewport().get_visible_rect().size
 	var view_i := Vector2i(roundi(view.x), roundi(view.y))
@@ -369,7 +395,7 @@ func _screenshot(params: Dictionary) -> Dictionary:
 		image.convert(Image.FORMAT_RGBA8)
 	var png := image.save_png_to_buffer()
 	if png.is_empty():
-		return _fail("Screenshot failed: PNG encoding returned no data.")
+		return _fail("Screenshot failed: PNG encoding returned no data.", "RENDER_FAILED")
 	return _ok({
 		"png_base64": Marshalls.raw_to_base64(png),
 		"width": image.get_width(),
@@ -507,12 +533,12 @@ func _key(params: Dictionary) -> Dictionary:
 	var name := str(params.get("name", ""))
 	var keycode := _keycode(name)
 	if keycode == KEY_NONE:
-		return _fail("Unknown key '%s'." % name)
+		return _fail("Unknown key '%s'." % name, "UNKNOWN_INPUT")
 	var mods: Array = []
 	for m in params.get("modifiers", []):
 		var mod := str(m).to_lower()
 		if not ["shift", "ctrl", "alt", "meta"].has(mod):
-			return _fail("Unknown modifier '%s' (shift/ctrl/alt/meta)." % mod)
+			return _fail("Unknown modifier '%s' (shift/ctrl/alt/meta)." % mod, "UNKNOWN_INPUT")
 		mods.append(mod)
 	var hold_ms := clampi(int(params.get("hold_ms", 0)), 0, MAX_HOLD_MS)
 	for mod in mods:
@@ -542,7 +568,7 @@ func _action(params: Dictionary) -> Dictionary:
 		for a in InputMap.get_actions():
 			if not str(a).begins_with("ui_"):
 				known.append(str(a))
-		return _fail("Unknown input action '%s'. Project actions: %s" % [name, ", ".join(known)])
+		return _fail("Unknown input action '%s'. Project actions: %s" % [name, ", ".join(known)], "UNKNOWN_INPUT")
 	var hold_ms := clampi(int(params.get("hold_ms", 100)), 0, MAX_HOLD_MS)
 	var strength := clampf(float(params.get("strength", 1.0)), 0.0, 1.0)
 	var ev := InputEventAction.new()
@@ -573,16 +599,16 @@ func _type_text(params: Dictionary) -> Dictionary:
 	if params.has("path") or params.has("text_match") or params.has("name") or params.has("type"):
 		var picked := _pick(params, true)
 		if picked.has("error"):
-			return _fail(str(picked["error"]))
+			return _fail_from(picked)
 		target = picked["node"]
 		if not target.is_visible_in_tree():
-			return _fail("Target '%s' is not visible." % target.get_path())
+			return _fail("Target '%s' is not visible." % target.get_path(), "NOT_VISIBLE")
 		target.grab_focus()
 		await get_tree().process_frame
 	else:
 		target = get_viewport().gui_get_focus_owner()
 	if target == null:
-		return _fail("No control has keyboard focus. Pass path/text_match to pick the field (use find_nodes).")
+		return _fail("No control has keyboard focus. Pass path/text_match to pick the field (use find_nodes).", "NO_FOCUS")
 	if bool(params.get("clear", false)):
 		_send_key(KEY_A, true, ["ctrl"])
 		_send_key(KEY_A, false, ["ctrl"])
@@ -821,7 +847,7 @@ func _hotspot_by(params: Dictionary) -> Dictionary:
 func _find_nodes(params: Dictionary) -> Dictionary:
 	var root := _search_root(params)
 	if root == null:
-		return _fail("root not found: '%s'." % params.get("root", ""))
+		return _fail("root not found: '%s'." % params.get("root", ""), "NODE_NOT_FOUND")
 	var limit := clampi(int(params.get("limit", 50)), 1, MAX_FOUND)
 	var found: Array = []
 	_collect(root, params, found, limit + 1)
@@ -846,16 +872,16 @@ func _pick(params: Dictionary, need_control: bool) -> Dictionary:
 	if path.begins_with("hotspot:"):
 		var hs: Array = _hotspot_by(params)["hits"]
 		if hs.is_empty():
-			return {"error": "Hotspot not found: '%s'. Use find_nodes." % path}
+			return {"error": "Hotspot not found: '%s'. Use find_nodes." % path, "code": "NODE_NOT_FOUND"}
 		return {"hotspot": hs[0]}
 	if not path.is_empty():
 		node = _resolve(path)
 		if node == null:
-			return {"error": "Node not found: '%s'. Use find_nodes or scene_tree." % path}
+			return {"error": "Node not found: '%s'. Use find_nodes or scene_tree." % path, "code": "NODE_NOT_FOUND"}
 	else:
 		var root := _search_root(params)
 		if root == null:
-			return {"error": "root not found: '%s'." % params.get("root", "")}
+			return {"error": "root not found: '%s'." % params.get("root", ""), "code": "NODE_NOT_FOUND"}
 		var found: Array = []
 		_collect(root, params, found, MAX_FOUND)
 		var index := int(params.get("index", 0))
@@ -865,14 +891,14 @@ func _pick(params: Dictionary, need_control: bool) -> Dictionary:
 			for h in _hotspot_by(params)["hits"]:
 				found.append(h)
 		if found.is_empty():
-			return {"error": "No node matches %s. Try find_nodes with a looser query." % JSON.stringify(_query_of(params))}
+			return {"error": "No node matches %s. Try find_nodes with a looser query." % JSON.stringify(_query_of(params)), "code": "NODE_NOT_FOUND"}
 		if index < 0 or index >= found.size():
-			return {"error": "index %d out of range: %d nodes match." % [index, found.size()]}
+			return {"error": "index %d out of range: %d nodes match." % [index, found.size()], "code": "NODE_NOT_FOUND"}
 		if found[index] is Dictionary:
 			return {"hotspot": found[index]}
 		node = found[index]
 	if need_control and not (node is Control):
-		return {"error": "'%s' is a %s, not a Control." % [node.get_path(), node.get_class()]}
+		return {"error": "'%s' is a %s, not a Control." % [node.get_path(), node.get_class()], "code": "WRONG_TYPE"}
 	return {"node": node}
 
 
@@ -915,12 +941,12 @@ func _select_option(params: Dictionary) -> Dictionary:
 		q["type"] = "OptionButton"
 	var picked := _pick(q, true)
 	if picked.has("error"):
-		return _fail(str(picked["error"]))
+		return _fail_from(picked)
 	if not (picked.get("node") is OptionButton):
-		return _fail("'%s' is not an OptionButton." % picked["node"].get_path())
+		return _fail("'%s' is not an OptionButton." % picked["node"].get_path(), "WRONG_TYPE")
 	var ob := picked["node"] as OptionButton
 	if ob.disabled or not ob.is_visible_in_tree():
-		return _fail("'%s' is disabled or hidden." % ob.get_path())
+		return _fail("'%s' is disabled or hidden." % ob.get_path(), "DISABLED")
 	var items: Array = []
 	for i in ob.item_count:
 		items.append(ob.get_item_text(i))
@@ -939,9 +965,9 @@ func _select_option(params: Dictionary) -> Dictionary:
 					idx = i
 					break
 	if idx < 0 or idx >= items.size():
-		return _fail("No entry %s in %s. Entries: %s" % [params.get("item", params.get("item_index")), ob.get_path(), items])
+		return _fail("No entry %s in %s. Entries: %s" % [params.get("item", params.get("item_index")), ob.get_path(), items], "ITEM_NOT_FOUND")
 	if ob.is_item_disabled(idx):
-		return _fail("Entry '%s' is disabled." % items[idx])
+		return _fail("Entry '%s' is disabled." % items[idx], "DISABLED")
 	ob.select(idx)
 	ob.item_selected.emit(idx)
 	await get_tree().process_frame
@@ -954,12 +980,12 @@ func _select_option(params: Dictionary) -> Dictionary:
 func _click(params: Dictionary) -> Dictionary:
 	var picked := _pick(params, false)
 	if picked.has("error"):
-		return _fail(str(picked["error"]))
+		return _fail_from(picked)
 	if picked.has("hotspot"):
 		var h: Dictionary = picked["hotspot"]
 		var at := Vector2(float(h["center"][0]), float(h["center"][1]))
 		if not get_viewport().get_visible_rect().has_point(at):
-			return _fail("hotspot '%s' centre %s is outside the viewport." % [h["path"], at])
+			return _fail("hotspot '%s' centre %s is outside the viewport." % [h["path"], at], "OUT_OF_VIEW")
 		var hres: Dictionary = await _tap(at, params)
 		if hres.get("ok", false):
 			hres["result"]["target"] = h
@@ -969,9 +995,9 @@ func _click(params: Dictionary) -> Dictionary:
 	if node is Control:
 		var c := node as Control
 		if not c.is_visible_in_tree():
-			return _fail("'%s' is not visible." % c.get_path())
+			return _fail("'%s' is not visible." % c.get_path(), "NOT_VISIBLE")
 		if c is BaseButton and (c as BaseButton).disabled:
-			return _fail("'%s' is disabled." % c.get_path())
+			return _fail("'%s' is disabled." % c.get_path(), "DISABLED")
 		center = _screen_rect(c).get_center()
 		var clip := _clip_rect(c)
 		if clip.size.x > 0 and not clip.has_point(center):
@@ -990,14 +1016,14 @@ func _click(params: Dictionary) -> Dictionary:
 			center = _screen_rect(c).get_center()
 			clip = _clip_rect(c)
 		if clip.size.x > 0 and not clip.has_point(center):
-			return _fail("'%s' is cut off by %s (not in a list that can scroll to it)." % [c.get_path(), _rect_list(clip)])
+			return _fail("'%s' is cut off by %s (not in a list that can scroll to it)." % [c.get_path(), _rect_list(clip)], "OUT_OF_VIEW")
 	elif node is Node2D:
 		center = _node2d_pos(node as Node2D)
 	else:
-		return _fail("'%s' (%s) has no position to click." % [node.get_path(), node.get_class()])
+		return _fail("'%s' (%s) has no position to click." % [node.get_path(), node.get_class()], "WRONG_TYPE")
 	var view := get_viewport().get_visible_rect()
 	if not view.has_point(center):
-		return _fail("'%s' centre %s is outside the viewport %s." % [node.get_path(), center, view.size])
+		return _fail("'%s' centre %s is outside the viewport %s." % [node.get_path(), center, view.size], "OUT_OF_VIEW")
 	var target_path := str(node.get_path())
 	var target_info := _describe(node)
 	var watch_cover := node is Control and not bool(params.get("touch", false)) \
@@ -1045,7 +1071,7 @@ func _wait_for(params: Dictionary) -> Dictionary:
 	var log_from: int = _engine_log.last_id() if _engine_log != null else 0
 	var probe: Dictionary = _probe(params, log_from, null, true)
 	if probe.has("error"):
-		return _fail(str(probe["error"]))
+		return _fail_from(probe)
 	var initial: Variant = probe.get("value")
 	while true:
 		if bool(probe.get("met", false)):
@@ -1055,9 +1081,9 @@ func _wait_for(params: Dictionary) -> Dictionary:
 		await get_tree().process_frame
 		probe = _probe(params, log_from, initial, false)
 		if probe.has("error"):
-			return _fail(str(probe["error"]))
+			return _fail_from(probe)
 	return _fail("Timed out after %d ms waiting for %s. Last value: %s" % [
-		timeout_ms, JSON.stringify(_condition_of(params)), JSON.stringify(_serialize(probe.get("value"), 0))])
+		timeout_ms, JSON.stringify(_condition_of(params)), JSON.stringify(_serialize(probe.get("value"), 0))], "TIMEOUT")
 
 
 func _condition_of(params: Dictionary) -> Dictionary:
@@ -1077,7 +1103,7 @@ func _changed(value: Variant, initial: Variant, first: bool) -> bool:
 func _probe(params: Dictionary, log_from: int, initial: Variant, first: bool) -> Dictionary:
 	if params.has("log_contains"):
 		if _engine_log == null:
-			return {"error": "log_contains needs engine log capture (Godot 4.5+)."}
+			return {"error": "log_contains needs engine log capture (Godot 4.5+).", "code": "UNSUPPORTED"}
 		var hits: Dictionary = _engine_log.read(log_from, [], str(params["log_contains"]), 1)
 		var entries: Array = hits["entries"]
 		return {"met": not entries.is_empty(), "value": entries[0]["text"] if not entries.is_empty() else null}
@@ -1088,7 +1114,7 @@ func _probe(params: Dictionary, log_from: int, initial: Variant, first: bool) ->
 	if params.has("state_key"):
 		var debug := _debug_node()
 		if debug == null or not debug.has_method("mcp_get_state"):
-			return {"error": "state_key needs a node in group 'mcp_debug' with mcp_get_state()."}
+			return {"error": "state_key needs a node in group 'mcp_debug' with mcp_get_state().", "code": "NOT_IMPLEMENTED"}
 		var value: Variant = _dig(debug.call("mcp_get_state"), str(params["state_key"]))
 		if bool(params.get("changed", false)):
 			return {"met": _changed(value, initial, first), "value": value}
@@ -1338,7 +1364,7 @@ func _scene_tree(params: Dictionary) -> Dictionary:
 	if not root_path.is_empty():
 		root_node = _resolve(root_path)
 		if root_node == null:
-			return {"error": "root not found: '%s'." % root_path}
+			return {"error": "root not found: '%s'." % root_path, "code": "NODE_NOT_FOUND"}
 	else:
 		root_node = get_tree().current_scene
 		if root_node == null:
@@ -1383,7 +1409,7 @@ func _tree_node(node: Node, depth: int, max_depth: int, max_nodes: int, visible_
 func _node_state(path: String, properties: Variant) -> Dictionary:
 	var node := _resolve(path)
 	if node == null:
-		return _fail("Node not found: '%s'. Use scene_tree or find_nodes to see valid paths." % path)
+		return _fail("Node not found: '%s'. Use scene_tree or find_nodes to see valid paths." % path, "NODE_NOT_FOUND")
 	var result := _describe(node)
 	var props := {}
 	if typeof(properties) == TYPE_ARRAY:
@@ -1406,10 +1432,10 @@ func _debug_node() -> Node:
 func _game_state(params: Dictionary) -> Dictionary:
 	var node := _debug_node()
 	if node == null or not node.has_method("mcp_get_state"):
-		return _fail("game state not implemented: add a node to group 'mcp_debug' with func mcp_get_state() -> Dictionary. See README example.")
+		return _fail("game state not implemented: add a node to group 'mcp_debug' with func mcp_get_state() -> Dictionary. See README example.", "NOT_IMPLEMENTED")
 	var state: Variant = node.call("mcp_get_state")
 	if typeof(state) != TYPE_DICTIONARY:
-		return _fail("mcp_get_state() must return a Dictionary, got %s." % type_string(typeof(state)))
+		return _fail("mcp_get_state() must return a Dictionary, got %s." % type_string(typeof(state)), "GAME_ERROR")
 	var key := str(params.get("key", ""))
 	if not key.is_empty():
 		return _ok({"key": key, "value": _serialize(_dig(state, key), 0)})
@@ -1421,7 +1447,7 @@ func _advance_offline(seconds: float) -> Dictionary:
 		return _fail("seconds out of range [0, 604800] (max 7 days).")
 	var node := _debug_node()
 	if node == null or not node.has_method("mcp_advance_offline"):
-		return _fail("advance_offline not implemented: add func mcp_advance_offline(seconds: float) to the 'mcp_debug' node. See README example.")
+		return _fail("advance_offline not implemented: add func mcp_advance_offline(seconds: float) to the 'mcp_debug' node. See README example.", "NOT_IMPLEMENTED")
 	var outcome: Variant = node.call("mcp_advance_offline", seconds)
 	return _ok({"advanced_seconds": seconds, "result": _serialize(outcome, 0)})
 
@@ -1432,18 +1458,18 @@ func _advance_offline(seconds: float) -> Dictionary:
 func _game_command(name: String, args: Variant) -> Dictionary:
 	var node := _debug_node()
 	if node == null or not node.has_method("mcp_command"):
-		return _fail("game_command not implemented: add func mcp_command(name: String, args: Dictionary) to the 'mcp_debug' node. See README.")
+		return _fail("game_command not implemented: add func mcp_command(name: String, args: Dictionary) to the 'mcp_debug' node. See README.", "NOT_IMPLEMENTED")
 	if typeof(args) != TYPE_DICTIONARY:
 		return _fail("args must be an object.")
 	var outcome: Variant = await node.call("mcp_command", name, args)
 	if outcome is Dictionary and (outcome as Dictionary).has("error") and (outcome as Dictionary).size() == 1:
-		return _fail(str(outcome["error"]))
+		return _fail(str(outcome["error"]), "GAME_ERROR")
 	return _ok({"command": name, "result": _serialize(outcome, 0)})
 
 
 func _engine_log_read(params: Dictionary) -> Dictionary:
 	if _engine_log == null:
-		return _fail("Engine log capture needs Godot 4.5+ (OS.add_logger). Read the Godot console instead, or start the game with launch_game and use game_output.")
+		return _fail("Engine log capture needs Godot 4.5+ (OS.add_logger). Read the Godot console instead, or start the game with launch_game and use game_output.", "UNSUPPORTED")
 	var levels: Array = []
 	for l in params.get("levels", []):
 		levels.append(str(l))

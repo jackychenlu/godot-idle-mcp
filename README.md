@@ -2,7 +2,7 @@
 
 讓 AI agent 實際「玩」你的 Godot 遊戲來測試：看畫面、照字找按鈕點、打中文、按住方向鍵走路、等畫面切換、抓引擎錯誤、比對截圖，還能自己開關遊戲、同時開兩個客戶端測多人。原本為放置遊戲做的離線收益模擬也保留。
 
-> **English summary:** An original MCP server + Godot debug bridge for AI play-testing. Python 3 stdlib only (zero dependencies), Godot 4.5+ addon (4.7 tested), localhost-only TCP with token auth, debug builds only, no eval. 27 tools: find/click nodes by visible text (plus game-declared hotspots for custom-drawn UI), dropdown picks, Unicode typing, input actions with hold, wait_for conditions, engine error capture, UI audit, screenshot baselines + diffs, game-defined state and commands, and launching/stopping several game instances. MIT licensed.
+> **English summary:** An original MCP server + Godot debug bridge for AI play-testing. Python 3 stdlib only (zero dependencies), Godot 4.5+ addon (4.7 tested), localhost-only TCP with token auth (the server checks an HMAC proof before it sends the token), fixed error codes, debug builds only, no eval. 27 tools: find/click nodes by visible text (plus game-declared hotspots for custom-drawn UI), dropdown picks, Unicode typing, input actions with hold, wait_for conditions, engine error capture, UI audit, screenshot baselines + diffs, game-defined state and commands, and launching/stopping several game instances. MIT licensed.
 
 ## 架構
 
@@ -13,7 +13,7 @@ AI agent (Claude Code / Codex / ...)
 server/godot_idle_mcp.py   ← Python 3 標準函式庫，零相依
     │  ├─ launch_game：啟動／關閉遊戲、收主控台輸出、多開
     │  ├─ 截圖存檔與比對（純 Python PNG 解碼）
-    │  │  TCP 127.0.0.1，token 認證，一次呼叫一條連線
+    │  │  TCP 127.0.0.1，token 認證（先用 hello 驗證對方知道 token 才送），一次呼叫一條連線
     ▼
 addons/godot_idle_mcp/bridge.gd  ← Godot autoload，只在 debug build 啟動
 addons/godot_idle_mcp/log_capture.gd ← 引擎錯誤／警告／print 擷取（Godot 4.5+ Logger）
@@ -157,7 +157,37 @@ launch_game(instance="member", ...)        # 第二個客戶端測多人
 
 ## 安全
 
-localhost only、token 必填、debug build only、無 eval、參數雙邊驗證、訊息大小與連線時間上限。`launch_game` 只會開設定好的 `GODOT_BIN` 與 `GODOT_PROJECT`，agent 給的參數一律放在 `--` 之後（只有遊戲讀得到）。截圖只寫進 artifacts 資料夾，檔名不能含路徑。威脅模型與使用規則見 [SECURITY.md](SECURITY.md)。**不要在 release build 啟用，不要把 port 對外開。**
+localhost only、token 必填、送 token 前先驗證對方（HMAC，見 SECURITY.md）、debug build only、無 eval、參數雙邊驗證、訊息大小與連線時間上限。`launch_game` 只會開設定好的 `GODOT_BIN` 與 `GODOT_PROJECT`，agent 給的參數一律放在 `--` 之後（只有遊戲讀得到）。截圖只寫進 artifacts 資料夾，檔名不能含路徑。威脅模型與使用規則見 [SECURITY.md](SECURITY.md)。**不要在 release build 啟用，不要把 port 對外開。**
+
+## 錯誤碼
+
+工具出錯時，回應文字以固定的錯誤碼開頭（例如 `NODE_NOT_FOUND: Node not found: ...`），同時放在 `structuredContent.error`：`{"code", "message", "next"}`。`next` 是通常有幫助的下一個工具（例如 `find_nodes`），沒有就省略。agent 可以照錯誤碼分支，不用解析文字。
+
+| 錯誤碼 | 意思 |
+|---|---|
+| `BAD_REQUEST` | 參數不對或超出範圍（伺服器端驗證失敗時不會送到遊戲） |
+| `UNKNOWN_TOOL` / `UNKNOWN_METHOD` | 沒有這個工具／bridge 不認得這個方法 |
+| `NOT_CONFIGURED` | 缺設定：token、`GODOT_PROJECT`、`GODOT_BIN` 開不起來 |
+| `INSTANCE_NOT_FOUND` | 沒有這個 instance |
+| `FILE_NOT_FOUND` / `BAD_IMAGE` | artifacts 裡沒有這張圖／圖檔讀不了 |
+| `CONNECTION_FAILED` | 連不上 bridge（遊戲沒開、沒啟用外掛） |
+| `BRIDGE_TIMEOUT` | bridge 沒在時限內回應（遊戲可能卡住） |
+| `BRIDGE_UNVERIFIED` | port 上的程式證明不了它知道 token：token 不一致、bridge 早於 0.4.0，或別的程式佔了 port。token 沒有送出 |
+| `AUTH_FAILED` | bridge 拒絕 token |
+| `GAME_EXITED` | `launch_game` 開的遊戲已經結束（附結束碼與最後的錯誤） |
+| `NODE_NOT_FOUND` | 找不到節點、熱區或根節點，或 `index` 超出範圍 |
+| `ITEM_NOT_FOUND` | 下拉選單沒有這一項 |
+| `WRONG_TYPE` | 節點型別不對（例如不是 Control、不是 OptionButton） |
+| `NOT_VISIBLE` / `DISABLED` | 看不到／停用中 |
+| `OUT_OF_VIEW` | 在畫面外，或被切掉且所在清單捲不到 |
+| `NO_FOCUS` | 沒有控制項有鍵盤焦點 |
+| `UNKNOWN_INPUT` | 不認得的按鍵、修飾鍵或 Input Map 動作 |
+| `TIMEOUT` | `wait_for` 等不到條件成立 |
+| `RENDER_FAILED` | 截圖失敗（沒有 renderer） |
+| `NOT_IMPLEMENTED` | 遊戲沒實作對應的 `mcp_debug` 方法 |
+| `UNSUPPORTED` | 這個 Godot 版本不支援（例如引擎 log 需要 4.5+） |
+| `GAME_ERROR` | 遊戲自己的 `mcp_debug` 方法回報錯誤或回傳型別不對 |
+| `BRIDGE_ERROR` | 舊版 bridge 回的錯誤，沒有錯誤碼 |
 
 ## 測試
 
@@ -185,4 +215,4 @@ python3 -m unittest tests.test_godot_live -v
 
 ## 版本
 
-0.2.0，MIT License。變更紀錄見 [CHANGELOG.md](CHANGELOG.md)。
+0.4.0，MIT License。變更紀錄見 [CHANGELOG.md](CHANGELOG.md)。

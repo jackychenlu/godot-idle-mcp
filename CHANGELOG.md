@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.4.0 — 2026-12-20
+
+- Hello check before the token (#4): the server no longer sends the token to
+  whatever answers on the bridge port. It first sends `hello` with a random
+  nonce and no token; the bridge answers with
+  HMAC-SHA256(token, "godot-idle-mcp/bridge:" + nonce). Only a listener that
+  proves the token gets requests that carry it. While launch_game waits for a
+  new game, its polls carry no token; if another program answers on the port,
+  launch_game stops the game and fails with BRIDGE_UNVERIFIED. The check runs
+  once per port and token and again after a connection fails.
+- Error codes (#5): every error result starts with a fixed code
+  (`NODE_NOT_FOUND: Node not found: ...`) and carries
+  `structuredContent.error` = `{code, message, next}`, where `next` names the
+  tool that usually helps. The codes are listed in the README. The message
+  text is unchanged.
+- **Compatibility:** update the addon and the server together. A 0.4.0 server
+  refuses a bridge from 0.3.x (it cannot answer hello) with
+  BRIDGE_UNVERIFIED and sends it no token. A 0.3.x server still works with a
+  0.4.0 bridge; its errors then arrive without codes. A wrong
+  GODOT_IDLE_MCP_TOKEN now shows as BRIDGE_UNVERIFIED (the check fails before
+  any request), not "Invalid token".
+
 ## 0.3.1 — 2026-12-20
 
 - Password fields (LineEdit.secret) never echo what was typed: find_nodes,

@@ -5,6 +5,8 @@ Run from the project root:  python3 -m unittest discover -s tests -v
 """
 
 import base64
+import hashlib
+import hmac
 import json
 import os
 import socket
@@ -21,6 +23,45 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "server"))
 import godot_idle_mcp as mcp  # noqa: E402
 
 TOKEN = "test-token-123"
+
+
+def hello_proof(token, nonce):
+    return hmac.new(token.encode(), (mcp.HELLO_PREFIX + nonce).encode(), hashlib.sha256).hexdigest()
+
+
+class Listener(threading.Thread):
+    """A program on a port that is not the game's bridge: records what it gets."""
+
+    def __init__(self, reply, port=0):
+        super().__init__(daemon=True)
+        self.reply = reply
+        self.sock = socket.socket()
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("127.0.0.1", port))
+        self.sock.listen(5)
+        self.port = self.sock.getsockname()[1]
+        self.requests = []
+
+    def run(self):
+        while True:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            with conn:
+                data = b""
+                while b"\n" not in data:
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        break
+                    data += chunk
+                if data:
+                    req = json.loads(data.split(b"\n")[0])
+                    self.requests.append(req)
+                    conn.sendall((json.dumps(self.reply(req)) + "\n").encode())
+
+    def stop(self):
+        self.sock.close()
 FAKE_PNG = base64.b64encode(mcp.png_encode(2, 2, b"\x00\x00\x00\xff" * 4)).decode()
 
 
@@ -54,7 +95,10 @@ class MockBridge(threading.Thread):
                     continue
                 req = json.loads(data.split(b"\n")[0])
                 self.requests.append(req)
-                if req.get("token") != TOKEN:
+                if req.get("method") == "hello" and "token" not in req:
+                    resp = {"ok": True, "result": {"proof": hello_proof(TOKEN, req["nonce"]),
+                                                   "bridge_version": "0.4.0"}}
+                elif req.get("token") != TOKEN:
                     resp = {"ok": False, "error": "Invalid token."}
                 elif req["method"] == "ping":
                     resp = {"ok": True, "result": {"pong": True, "bridge_version": "0.3.0"}}
@@ -63,7 +107,7 @@ class MockBridge(threading.Thread):
                         "png_base64": FAKE_PNG, "width": 2, "height": 2,
                         "viewport_width": 2, "viewport_height": 2}}
                 elif req["method"] == "game_state":
-                    resp = {"ok": False, "error": "game state not implemented: ..."}
+                    resp = {"ok": False, "error": "game state not implemented: ...", "code": "NOT_IMPLEMENTED"}
                 else:
                     resp = {"ok": True, "result": {"method": req["method"],
                                                    "params": req["params"]}}
@@ -206,9 +250,67 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(data["changed_box"], [0, 0, 1, 1])
 
     def test_wrong_token(self):
+        before = len(self.bridge.requests)
         result = self.call("ping", token="wrong")
         self.assertTrue(result["isError"])
-        self.assertIn("Invalid token", result["content"][0]["text"])
+        self.assertEqual(result["structuredContent"]["error"]["code"], "BRIDGE_UNVERIFIED")
+        self.assertIn("GODOT_IDLE_MCP_TOKEN differs", result["content"][0]["text"])
+        # only the hello went out: the wrong token itself never reached the port
+        sent = self.bridge.requests[before:]
+        self.assertEqual([r["method"] for r in sent], ["hello"])
+        self.assertNotIn("token", sent[0])
+
+    def test_token_only_after_hello(self):
+        mcp._VERIFIED.clear()
+        before = len(self.bridge.requests)
+        server = self.server()
+        self.assertFalse(self.call("ping", server=server)["isError"])
+        self.assertFalse(self.call("ping", server=server)["isError"])
+        sent = self.bridge.requests[before:]
+        self.assertEqual([r["method"] for r in sent], ["hello", "ping", "ping"])
+        self.assertNotIn("token", sent[0])
+        self.assertTrue(32 <= len(sent[0]["nonce"]) <= 128)
+
+    def test_impostor_on_port_gets_no_token(self):
+        for name, reply in (
+                ("wrong proof", lambda r: {"ok": True, "result": {"proof": "00" * 32}}),
+                ("old bridge", lambda r: {"ok": False, "error": "Invalid token."}),
+                ("garbage", lambda r: {"ok": True, "result": "hi"})):
+            with self.subTest(listener=name):
+                other = Listener(reply)
+                other.start()
+                try:
+                    result = self.call("ping", port=other.port)
+                finally:
+                    other.stop()
+                self.assertTrue(result["isError"])
+                self.assertTrue(result["content"][0]["text"].startswith("BRIDGE_UNVERIFIED: "))
+                self.assertEqual(len(other.requests), 1)
+                self.assertNotIn("token", other.requests[0])
+
+    def test_error_codes(self):
+        result = self.call("game_state")
+        self.assertTrue(result["content"][0]["text"].startswith("NOT_IMPLEMENTED: game state not implemented"))
+        self.assertEqual(result["structuredContent"]["error"]["code"], "NOT_IMPLEMENTED")
+        result = self.call("tap", {"x": -1, "y": 1})
+        self.assertEqual(result["structuredContent"]["error"]["code"], "BAD_REQUEST")
+        result = self.call("ping", port=1)
+        error = result["structuredContent"]["error"]
+        self.assertEqual(error["code"], "CONNECTION_FAILED")
+        self.assertEqual(error["next"]["tool"], "launch_game")
+        self.assertIn("Next: launch_game", result["content"][0]["text"])
+        self.assertEqual(self.call("nope")["structuredContent"]["error"]["code"], "UNKNOWN_TOOL")
+        # a bridge error without a code (older bridge) still comes through
+        old = Listener(lambda r: ({"ok": True, "result": {"proof": hello_proof(TOKEN, r["nonce"])}}
+                                  if r["method"] == "hello" else {"ok": False, "error": "something"}))
+        old.start()
+        try:
+            result = self.call("ping", port=old.port)
+        finally:
+            old.stop()
+        self.assertEqual(result["structuredContent"]["error"], {"code": "BRIDGE_ERROR", "message": "something"})
+        for code in mcp.NEXT_TOOL:
+            self.assertIn(code, mcp.ERROR_CODES)
 
     def test_missing_token_explains_setup(self):
         result = self.call("ping", token="")
@@ -364,6 +466,13 @@ FAKE_GODOT = textwrap.dedent('''
         while b"\\n" not in data:
             data += c.recv(4096)
         req = json.loads(data.split(b"\\n")[0])
+        if req["method"] == "hello":
+            import hashlib, hmac
+            proof = hmac.new(os.environ["GODOT_IDLE_MCP_TOKEN"].encode(),
+                             ("godot-idle-mcp/bridge:" + req["nonce"]).encode(), hashlib.sha256).hexdigest()
+            c.sendall((json.dumps({"ok": True, "result": {"proof": proof}}) + "\\n").encode())
+            c.close()
+            continue
         if req["method"] == "click":
             print("ERROR: Object freed while a signal is being emitted from it.", flush=True)
             print("   GDScript backtrace (most recent call first):", flush=True)
@@ -433,7 +542,8 @@ class LaunchTest(unittest.TestCase):
         self.assertEqual(len(lines["lines"]), 1)
         stopped = self.call("stop_game", {"instance": "member"})
         self.assertFalse(stopped["isError"])
-        self.assertTrue(self.call("game_output", {"instance": "member"})["isError"])
+        gone = self.call("game_output", {"instance": "member"})
+        self.assertEqual(gone["structuredContent"]["error"]["code"], "INSTANCE_NOT_FOUND")
 
     def test_crash_before_ready_shows_output(self):
         out = self.call("launch_game", {"args": ["--crash"], "wait_ready_ms": 10000})
@@ -457,6 +567,20 @@ class LaunchTest(unittest.TestCase):
         self.assertNotIn("libc.so.6", text)
         # later calls say the same instead of a bare connection error
         self.assertIn("no longer running", self.call("ping")["content"][0]["text"])
+
+    def test_launch_with_another_program_on_the_port(self):
+        other = Listener(lambda r: {"ok": True, "result": {"proof": "ab" * 32}})
+        other.start()
+        try:
+            out = self.call("launch_game", {"port": other.port, "wait_ready_ms": 5000})
+        finally:
+            other.stop()
+        self.assertTrue(out["isError"])
+        self.assertIn(out["structuredContent"]["error"]["code"], ("BRIDGE_UNVERIFIED", "GAME_EXITED"))
+        self.assertTrue(other.requests)
+        for req in other.requests:
+            self.assertNotIn("token", req)
+        self.assertNotIn("default", self.server.games)
 
     def test_launch_validation(self):
         for args in ({"args": "--x"}, {"args": ["a"] * 40}, {"resolution": "big"},
