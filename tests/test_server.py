@@ -169,6 +169,16 @@ class ServerTest(unittest.TestCase):
         self.assertIn("add (10, 20)", out["content"][-1]["text"])
         self.assertTrue(self.call("screenshot", {"scale": 9})["isError"])
 
+    def test_tap_on_a_target_is_a_touch_click(self):
+        self.assertFalse(self.call("tap", {"path": "hotspot:pause"})["isError"])
+        sent = self.bridge.requests[-1]
+        self.assertEqual(sent["method"], "click")
+        self.assertEqual(sent["params"]["path"], "hotspot:pause")
+        self.assertTrue(sent["params"]["touch"])
+        self.assertFalse(self.call("tap", {"x": 5, "y": 6})["isError"])
+        self.assertEqual(self.bridge.requests[-1]["method"], "tap")
+        self.assertTrue(self.call("tap", {})["isError"])
+
     def test_select_option_validation(self):
         out = self.call("select_option", {"item": "好友"})
         self.assertFalse(out["isError"], out)
@@ -387,6 +397,8 @@ class LaunchTest(unittest.TestCase):
             "PATH": os.environ.get("PATH", ""),
             # Windows sockets need SYSTEMROOT in a child's environment (WinError 10106 without it)
             "SYSTEMROOT": os.environ.get("SYSTEMROOT", ""),
+            # a free port, so a game already running on the default one does not get in the way
+            "GODOT_IDLE_MCP_PORT": str(mcp.Server._free_port()),
         })
 
     def tearDown(self):

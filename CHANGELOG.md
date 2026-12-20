@@ -4,6 +4,8 @@
 
 - Password fields (LineEdit.secret) never echo what was typed: find_nodes,
   type_text's text_now and snapshots show • per character.
+- tap on a target (path, text_match… or a hotspot) instead of x/y: a touch
+  click on it, the same as click(..., touch=true).
 - launch_game `background`: the window opens far off-screen so it does not
   cover the desktop; it still renders, so screenshots and input work.
   GODOT_IDLE_MCP_BACKGROUND=1 makes it the default.

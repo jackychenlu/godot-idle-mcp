@@ -700,8 +700,8 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "tap",
-        "description": "Click/tap at viewport coordinates (x, y). Mouse click by default; touch=true for touch events. Reports which control was under the pointer.",
-        "inputSchema": _schema(dict({"x": _NUM, "y": _NUM, "instance": _INSTANCE}, **_CLICK), ["x", "y"]),
+        "description": "Click/tap at viewport coordinates (x, y). Mouse click by default; touch=true for touch events. Reports which control was under the pointer. Without x/y but with a target (path, text_match, name, type, group; hotspots too) it taps that target with touch events, like click(..., touch=true).",
+        "inputSchema": _schema(dict({"x": _NUM, "y": _NUM, "instance": _INSTANCE}, **_CLICK, **_QUERY)),
     },
     {
         "name": "swipe",
@@ -1001,6 +1001,10 @@ class Server:
             instance = self.instance(arguments)
             if name in LOCAL_TOOLS:
                 return getattr(self, "_tool_" + name)(instance, arguments)
+            if name == "tap" and "x" not in arguments and "y" not in arguments \
+                    and any(k in arguments for k in ("path", "text_match", "name", "type", "group")):
+                # a tap on a target: click it with touch events unless the caller says otherwise
+                name, arguments = "click", dict(arguments, touch=arguments.get("touch", True))
             params = validate(name, arguments)
             client = self.bridge(instance)
             method = "game_state" if name == "idle_state" else name
