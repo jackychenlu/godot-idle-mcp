@@ -1,9 +1,19 @@
 # Changelog
 
+## 0.3.1 — 2026-12-20
+
+- Password fields (LineEdit.secret) never echo what was typed: find_nodes,
+  type_text's text_now and snapshots show • per character.
+- launch_game `background`: the window opens far off-screen so it does not
+  cover the desktop; it still renders, so screenshots and input work.
+  GODOT_IDLE_MCP_BACKGROUND=1 makes it the default.
+- Windows: backslashes in GODOT_IDLE_MCP_WRAPPER / GODOT_IDLE_MCP_GODOT_ARGS
+  paths are kept (they were read as shell escapes).
+
 ## 0.3.0 — 2026-12-19
 
-Fixes and tools from a full play-test of a real online RPG client (all town
-windows, crafting, party with two clients, phone portrait layout).
+Fixes and tools from play-testing a networked game client (many windows,
+two clients at once, a phone portrait layout).
 
 - A game that crashes during or between calls is reported as such: exit
   code, signal, and the script error with its GDScript backtrace (C++ frames
@@ -29,8 +39,8 @@ windows, crafting, party with two clients, phone portrait layout).
 ## 0.2.0 — 2026-12-19
 
 Play-testing tools, checked in a real Godot 4.7.1 (fixture project and a
-full online RPG client: login, character creation, town, windows, a fight,
-a 2x scaled phone UI and two clients at once).
+networked game client: login, menus, windows, gameplay, a 2x scaled phone
+UI and two clients at once).
 
 - New tools (26 in total): find_nodes, click, type_text, action, wait_for,
   ui_audit, game_state, game_command, set_paused, engine_log,

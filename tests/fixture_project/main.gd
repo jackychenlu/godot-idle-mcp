@@ -28,6 +28,12 @@ func _ready() -> void:
 	name_field.placeholder_text = "名字"
 	name_field.custom_minimum_size = Vector2(200, 30)
 	box.add_child(name_field)
+	var pw := LineEdit.new()
+	pw.name = "PasswordField"
+	pw.placeholder_text = "密碼"
+	pw.secret = true
+	pw.custom_minimum_size = Vector2(200, 30)
+	box.add_child(pw)
 	count_button = Button.new()
 	count_button.name = "CountButton"
 	count_button.text = "加一"

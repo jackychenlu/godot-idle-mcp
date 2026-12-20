@@ -39,7 +39,7 @@ class LiveBridgeTest(unittest.TestCase):
                    GODOT_IDLE_MCP_ARTIFACTS=os.path.join(cls.tmp, "artifacts"))
         env.pop("GODOT_IDLE_MCP_TOKEN", None)
         cls.server = mcp.Server(env=env)
-        out = cls.server.call_tool("launch_game", {"wait_ready_ms": 60000})
+        out = cls.server.call_tool("launch_game", {"wait_ready_ms": 60000, "background": True})
         if out["isError"]:
             raise RuntimeError(out["content"][0]["text"])
 
@@ -85,6 +85,12 @@ class LiveBridgeTest(unittest.TestCase):
         typed = self.data("type_text", {"text_match": "名字", "text": "測試兔", "clear": True})
         self.assertEqual(typed["text_now"], "測試兔")
         self.assertEqual(self.data("game_state", {"key": "name"})["value"], "測試兔")
+
+    def test_secret_field_is_masked(self):
+        typed = self.data("type_text", {"text_match": "密碼", "text": "hunter2", "clear": True})
+        self.assertEqual(typed["text_now"], "•" * 7)
+        found = self.data("find_nodes", {"name": "PasswordField"})
+        self.assertNotIn("hunter2", json.dumps(found, ensure_ascii=False))
 
     def test_action_hold_moves(self):
         before = self.data("game_state", {"key": "walker.x"})["value"]

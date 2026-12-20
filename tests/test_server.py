@@ -357,7 +357,7 @@ FAKE_GODOT = textwrap.dedent('''
         if req["method"] == "click":
             print("ERROR: Object freed while a signal is being emitted from it.", flush=True)
             print("   GDScript backtrace (most recent call first):", flush=True)
-            print("       [0] _build_stats (res://create.gd:282)", flush=True)
+            print("       [0] _build_list (res://menu.gd:120)", flush=True)
             print("handle_crash: Program crashed with signal 11", flush=True)
             print("[1] 7fcb90245330 (libc.so.6+45330)", flush=True)
             c.close()
@@ -385,6 +385,8 @@ class LaunchTest(unittest.TestCase):
             "GODOT_BIN": fake,
             "GODOT_IDLE_MCP_WRAPPER": f"{sys.executable} -I",
             "PATH": os.environ.get("PATH", ""),
+            # Windows sockets need SYSTEMROOT in a child's environment (WinError 10106 without it)
+            "SYSTEMROOT": os.environ.get("SYSTEMROOT", ""),
         })
 
     def tearDown(self):
@@ -392,6 +394,13 @@ class LaunchTest(unittest.TestCase):
 
     def call(self, name, args=None):
         return self.server.call_tool(name, args or {})
+
+    def test_launch_background_is_off_screen(self):
+        out = self.call("launch_game", {"background": True, "wait_ready_ms": 10000})
+        self.assertFalse(out["isError"], out)
+        self.assertIn("--position -20000,-20000", json.loads(out["content"][0]["text"])["command"])
+        plain = self.call("launch_game", {"wait_ready_ms": 10000})
+        self.assertNotIn("--position", json.loads(plain["content"][0]["text"])["command"])
 
     def test_launch_talk_output_stop(self):
         out = self.call("launch_game", {"args": ["--server=http://127.0.0.1:1"], "resolution": "800x600",
@@ -432,7 +441,7 @@ class LaunchTest(unittest.TestCase):
         text = out["content"][0]["text"]
         self.assertIn("no longer running", text)
         self.assertIn("signal 11", text)
-        self.assertIn("create.gd:282", text)
+        self.assertIn("menu.gd:120", text)
         self.assertNotIn("libc.so.6", text)
         # later calls say the same instead of a bare connection error
         self.assertIn("no longer running", self.call("ping")["content"][0]["text"])

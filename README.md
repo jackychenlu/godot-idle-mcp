@@ -78,7 +78,7 @@ env = { GODOT_BIN = "/path/to/godot", GODOT_PROJECT = "/path/to/your/game" }
 
 | 工具 | 用途 |
 |---|---|
-| `launch_game(args, instance, resolution, clean_user_data, headless)` | 用 `GODOT_BIN` 開 `GODOT_PROJECT`，等 bridge 回應才返回。`args` 放在 `--` 後面（遊戲自己的參數，如 `--server=...`）。`instance` 可同時開多個（例如 leader / member 測組隊）。`clean_user_data` 用空的 `user://`，不會帶到上次記住的帳號、設定、存檔 |
+| `launch_game(args, instance, resolution, clean_user_data, headless, background)` | 用 `GODOT_BIN` 開 `GODOT_PROJECT`，等 bridge 回應才返回。`args` 放在 `--` 後面（遊戲自己的參數，如 `--server=...`）。`instance` 可同時開多個（例如 leader / member 測組隊）。`clean_user_data` 用空的 `user://`，不會帶到上次記住的帳號、設定、存檔。`background` 把視窗開在螢幕外（照常繪製，截圖與輸入都能用，不擋使用者桌面；環境變數 `GODOT_IDLE_MCP_BACKGROUND=1` 設為預設） |
 | `stop_game(instance)` | 關掉並回傳最後輸出 |
 | `game_output(instance, contains, since_line)` | 遊戲主控台輸出（含啟動時的錯誤、遊戲自己的 print） |
 
@@ -137,16 +137,16 @@ env = { GODOT_BIN = "/path/to/godot", GODOT_PROJECT = "/path/to/your/game" }
 ## 典型流程（agent 會這樣用）
 
 ```text
-launch_game(args=["--server=http://127.0.0.1:18081"], resolution="1024x576", clean_user_data=true)
-wait_for(text_match="連線", exact=true)
-type_text(text_match="帳號", text="tester01")
-type_text(type="LineEdit", index=1, text="secret1")
-click(text_match="申請新帳號")
+launch_game(args=["--server=http://127.0.0.1:8080"], resolution="1024x576", clean_user_data=true, background=true)
+wait_for(text_match="Login", exact=true)
+type_text(text_match="ID", text="tester01")
+type_text(type="LineEdit", index=1, text="secret1")   # 密碼欄（secret）回報時一律遮成 •
+click(text_match="Register")
 wait_for(state_key="screen", equals="chars", timeout_ms=30000)
-click(text_match="建立角色")
-click(text_match="冷酷龍")                 # 圖片按鈕：比對 tooltip
-type_text(text_match="輸入名稱", text="測試龍")
-click(text_match="完成", exact=true)
+click(text_match="New character")
+click(text_match="Knight")                 # 圖片按鈕：比對 tooltip
+type_text(text_match="Name", text="Tester")
+click(text_match="OK", exact=true)
 wait_for(state_key="screen", equals="town")
 action(name="move_right", hold_ms=1200)
 screenshot(save_as="town")                 # 圖片像素就是點擊座標

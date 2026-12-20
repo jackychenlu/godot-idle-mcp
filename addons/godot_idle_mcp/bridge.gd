@@ -21,7 +21,7 @@ extends Node
 ## its content (stretch modes, Window.content_scale_factor) the bridge maps
 ## them to window pixels before injecting input.
 
-const BRIDGE_VERSION := "0.3.0"
+const BRIDGE_VERSION := "0.3.1"
 const MAX_REQUEST_BYTES := 65536
 const CONNECTION_DEADLINE_MS := 10000
 const MAX_LOG_ENTRIES := 200
@@ -634,7 +634,10 @@ func _node_text(n: Node) -> Variant:
 			return t
 	elif n is LineEdit:
 		var le := n as LineEdit
-		return le.text if not le.text.is_empty() else le.placeholder_text
+		if le.text.is_empty():
+			return le.placeholder_text
+		# a password field never echoes what was typed into it (find_nodes, type_text's text_now, snapshots)
+		return "•".repeat(le.text.length()) if le.secret else le.text
 	elif n is TextEdit:
 		return (n as TextEdit).text
 	elif n is RichTextLabel:

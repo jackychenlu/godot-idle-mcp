@@ -50,7 +50,7 @@ import time
 import zlib
 from typing import Any, Callable, Optional
 
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 SUPPORTED_PROTOCOL_VERSIONS = {"2024-11-05", "2025-03-26", "2025-06-18"}
 
@@ -370,6 +370,14 @@ def _int(params: dict, name: str, lo: int, hi: int, default: Optional[int] = Non
     if not (lo <= value <= hi):
         raise ToolError(f"Parameter '{name}'={value} is out of range [{lo}, {hi}].")
     return value
+
+
+def _split_command(value: str) -> list[str]:
+    """Shell-style words of an env setting. On Windows a backslash is a path separator, not an escape
+    (C:\\Python\\python.exe), so it is read as a forward slash, which Windows takes as well."""
+    if os.name == "nt":
+        value = value.replace("\\", "/")
+    return shlex.split(value)
 
 
 def _bool(params: dict, name: str, default: bool = False) -> bool:
@@ -737,7 +745,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "scene_tree",
-        "description": "Snapshot of the scene tree (name, type, path, visible text) with depth and node-count caps. root picks a subtree (e.g. an autoload such as /root/Wins); visible_only skips hidden branches.",
+        "description": "Snapshot of the scene tree (name, type, path, visible text) with depth and node-count caps. root picks a subtree (e.g. an autoload such as /root/UI); visible_only skips hidden branches.",
         "inputSchema": _schema(
             {"max_depth": _INT, "max_nodes": _INT, "root": _STR, "visible_only": _BOOL, "instance": _INSTANCE}),
     },
@@ -790,12 +798,13 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "launch_game",
-        "description": "Start the configured Godot project (GODOT_BIN, GODOT_PROJECT) as a debug run with the bridge enabled, wait until the bridge answers, and keep its console output. args go after '--' (the game's own user args, e.g. ['--server=http://127.0.0.1:18081']). Several instances can run at once (e.g. instance='member' for a second client). Restarts an instance that is already running.",
+        "description": "Start the configured Godot project (GODOT_BIN, GODOT_PROJECT) as a debug run with the bridge enabled, wait until the bridge answers, and keep its console output. args go after '--' (the game's own user args, e.g. ['--server=http://127.0.0.1:8080']). Several instances can run at once (e.g. instance='member' for a second client). Restarts an instance that is already running.",
         "inputSchema": _schema({
             "instance": _INSTANCE,
             "args": {"type": "array", "items": _STR, "description": "User args passed after '--'."},
             "resolution": {"type": "string", "description": "Window size like 1280x720 (portrait: 720x1280)."},
             "headless": {"type": "boolean", "description": "No window/renderer (screenshots will fail)."},
+            "background": {"type": "boolean", "description": "Open the window far off-screen so it does not cover the user's desktop; it still renders, so screenshots and input work. Default from GODOT_IDLE_MCP_BACKGROUND=1."},
             "clean_user_data": {"type": "boolean", "description": "Start with an empty user:// folder (no saved login, settings or saves from earlier runs)."},
             "port": _INT,
             "wait_ready_ms": {"type": "integer", "description": "How long to wait for the bridge (default 30000)."},
@@ -1104,6 +1113,7 @@ class Server:
         if resolution and not RESOLUTION_RE.match(resolution):
             raise ToolError("Parameter 'resolution' must look like 1280x720.")
         headless = _bool(arguments, "headless")
+        background = _bool(arguments, "background", default=self.env.get("GODOT_IDLE_MCP_BACKGROUND", "") == "1")
         clean = _bool(arguments, "clean_user_data")
         wait_ms = _int(arguments, "wait_ready_ms", 0, MAX_WAIT_MS, default=30000)
         if "port" in arguments:
@@ -1113,13 +1123,16 @@ class Server:
         if instance in self.games:
             self.games.pop(instance).stop()
         token = self.token or secrets.token_hex(16)
-        command = shlex.split(self.env.get("GODOT_IDLE_MCP_WRAPPER", ""))
+        command = _split_command(self.env.get("GODOT_IDLE_MCP_WRAPPER", ""))
         command += [self.env.get("GODOT_BIN", "godot"), "--path", project]
-        command += shlex.split(self.env.get("GODOT_IDLE_MCP_GODOT_ARGS", ""))
+        command += _split_command(self.env.get("GODOT_IDLE_MCP_GODOT_ARGS", ""))
         if headless:
             command.append("--headless")
         if resolution:
             command += ["--resolution", resolution]
+        if background and not headless:
+            # off every monitor: the window still renders (screenshots, input) but stays out of the user's way
+            command += ["--position", "-20000,-20000"]
         if args:
             command += ["--"] + args  # user args only: the game reads them, Godot does not
         child_env = dict(self.env, GODOT_IDLE_MCP_TOKEN=token, GODOT_IDLE_MCP_PORT=str(port))
