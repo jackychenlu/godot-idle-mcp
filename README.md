@@ -155,6 +155,15 @@ engine_log(levels=["error","script"])
 launch_game(instance="member", ...)        # 第二個客戶端測多人
 ```
 
+## 試玩測試的 skill
+
+[`skills/playtest/SKILL.md`](skills/playtest/SKILL.md) 教 agent 怎麼用這些工具測遊戲：操作、等待、斷言，引擎錯誤一律算失敗，並分清楚哪些真的跑過。Claude Code 的安裝方式是把資料夾複製到遊戲專案：
+
+```bash
+mkdir -p .claude/skills
+cp -r /path/to/godot-idle-mcp/skills/playtest .claude/skills/godot-playtest
+```
+
 ## 安全
 
 localhost only、token 必填、送 token 前先驗證對方（HMAC，見 SECURITY.md）、debug build only、無 eval、參數雙邊驗證、訊息大小與連線時間上限。`launch_game` 只會開設定好的 `GODOT_BIN` 與 `GODOT_PROJECT`，agent 給的參數一律放在 `--` 之後（只有遊戲讀得到）。截圖只寫進 artifacts 資料夾，檔名不能含路徑。威脅模型與使用規則見 [SECURITY.md](SECURITY.md)。**不要在 release build 啟用，不要把 port 對外開。**
@@ -204,6 +213,8 @@ GODOT_IDLE_MCP_WRAPPER="xvfb-run -a -s '-screen 0 1280x800x24'" \
 GODOT_IDLE_MCP_GODOT_ARGS="--rendering-driver opengl3" \
 python3 -m unittest tests.test_godot_live -v
 ```
+
+CI 在每次 push 到 `main` 和 PR 時跑這兩組測試，第二組用固定版本的 Godot；有任何一項被略過就算失敗。
 
 ## 限制
 

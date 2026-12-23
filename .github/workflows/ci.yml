@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  server:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      matrix:
+        python: ["3.9", "3.14"]
+    steps:
+      # actions are pinned to a commit, because a tag can be moved
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m unittest tests.test_server -v
+
+  godot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      # to change the version, take the new hash from SHA512-SUMS.txt of that Godot release
+      GODOT: 4.7.1-stable
+      GODOT_SHA512: 4ccdab7a48eeccbe8819a2fc1f6262f8d72065d98601bcb3743fcbd7ebd39f373758a788ee3293a05ec5b2c48538266c437404312e372225cd2df273945a2de9
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Godot
+        run: |
+          name="Godot_v${GODOT}_linux.x86_64"
+          curl -sSfL -o godot.zip "https://github.com/godotengine/godot/releases/download/${GODOT}/${name}.zip"
+          echo "${GODOT_SHA512}  godot.zip" | sha512sum -c
+          unzip -q godot.zip -d "$RUNNER_TEMP"
+          rm godot.zip
+          echo "GODOT_BIN=$RUNNER_TEMP/$name" >> "$GITHUB_ENV"
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq xvfb libgl1-mesa-dri
+      - name: Live tests
+        env:
+          GODOT_IDLE_MCP_WRAPPER: xvfb-run -a -s '-screen 0 1280x800x24'
+          GODOT_IDLE_MCP_GODOT_ARGS: --rendering-driver opengl3
+        run: |
+          set -o pipefail
+          python3 -m unittest tests.test_godot_live -v 2>&1 | tee live.log
+          # without GODOT_BIN every test is skipped and unittest still reports success
+          if grep -q "skipped" live.log; then echo "::error::live tests were skipped"; exit 1; fi
