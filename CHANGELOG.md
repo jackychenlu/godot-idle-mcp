@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- CI (#7): the server tests on Python 3.9 and 3.14, and the live tests in a
+  real Godot whose download is checked against a pinned SHA-512.
+- A playtest skill for agents (#6) in `skills/playtest/`.
+
 ## 0.4.0 — 2026-12-20
 
 - Hello check before the token (#4): the server no longer sends the token to
