@@ -10,7 +10,8 @@ permissions:
 
 jobs:
   server:
-    runs-on: ubuntu-latest
+    # newer images no longer offer Python 3.9, the oldest version supported here
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     strategy:
       matrix:
@@ -44,7 +45,8 @@ jobs:
           unzip -q godot.zip -d "$RUNNER_TEMP"
           rm godot.zip
           echo "GODOT_BIN=$RUNNER_TEMP/$name" >> "$GITHUB_ENV"
-      - run: sudo apt-get update -qq && sudo apt-get install -y -qq xvfb libgl1-mesa-dri
+      # the fixture game has Chinese text, which has no width without a font for it
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq xvfb libgl1-mesa-dri fonts-noto-cjk
       - name: Live tests
         env:
           GODOT_IDLE_MCP_WRAPPER: xvfb-run -a -s '-screen 0 1280x800x24'
