@@ -641,5 +641,108 @@ class PngTest(unittest.TestCase):
             mcp.png_decode(b"GIF89a....")
 
 
+
+class RunStepsTest(unittest.TestCase):
+    """run_steps and playthrough files, with call_tool replaced by canned answers."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.server = mcp.Server(env={"GODOT_IDLE_MCP_ARTIFACTS": tmp.name, "PLAY_NAME": "兔", "SECRET_KEY": "k"})
+        self.calls = []
+        self.answers = {}
+        real = self.server.call_tool
+
+        def call_tool(name, arguments):
+            if name == "run_steps":
+                return real(name, arguments)
+            self.calls.append((name, arguments))
+            queue = self.answers.get(name)
+            return queue.pop(0) if queue else mcp._tool_text("{}")
+
+        self.server.call_tool = call_tool
+
+    def run_steps(self, **arguments):
+        return self.server.call_tool("run_steps", arguments)
+
+    def names(self):
+        return [name for name, _ in self.calls if name != "wait_for"]
+
+    def test_runs_in_order_and_stops_at_the_first_failure(self):
+        self.answers["key"] = [mcp._tool_error("UNKNOWN_INPUT", "no such key")]
+        out = self.run_steps(steps=[{"tool": "ping"}, {"tool": "key", "args": {"name": "q"}}, {"tool": "ping"}])
+        self.assertEqual(self.names(), ["ping", "key"])
+        self.assertTrue(out["isError"])
+        self.assertEqual(out["structuredContent"]["error"]["code"], "UNKNOWN_INPUT")
+        self.assertIn("Step 2 (key) failed: no such key", out["content"][0]["text"])
+
+    def test_waits_for_a_node_but_does_not_repeat_other_failures(self):
+        missing = mcp._tool_error("NODE_NOT_FOUND", "nothing")
+        self.answers["click"] = [missing, missing]
+        self.assertFalse(self.run_steps(steps=[{"tool": "click", "args": {"text_match": "OK"}}])["isError"])
+        self.assertEqual(self.names(), ["click"] * 3)
+        self.calls.clear()
+        self.answers["click"] = [mcp._tool_error("BRIDGE_TIMEOUT", "slow")] * 2
+        self.assertTrue(self.run_steps(steps=[{"tool": "click", "args": {"text_match": "OK"}}])["isError"])
+        self.assertEqual(self.names(), ["click"])
+
+    def test_bad_steps_run_nothing(self):
+        good = {"tool": "ping"}
+        for steps in ([], "x", [good, {"tool": "nope"}], [good, {"tool": "run_steps"}], [good, {"tool": "ping", "args": 1}],
+                      [good, {"tool": "ping", "arguments": {}}], [good] * (mcp.MAX_STEPS + 1)):
+            self.assertTrue(self.run_steps(steps=steps)["isError"], steps)
+        self.assertTrue(self.run_steps()["isError"])
+        self.assertTrue(self.run_steps(steps=[good], play="x")["isError"])
+        self.assertEqual(self.calls, [])
+
+    def test_failed_comparison_or_slow_frames_fail_the_step(self):
+        for tool in ("screenshot_compare", "performance"):
+            self.answers[tool] = [mcp._tool_text('{"passed":false}')]
+            out = self.run_steps(steps=[{"tool": tool}])
+            self.assertEqual(out["structuredContent"]["error"]["code"], "STEP_FAILED", tool)
+
+    def test_only_play_variables_are_filled_in(self):
+        steps = [{"tool": "type_text", "args": {"text": "${PLAY_NAME} ${SECRET_KEY} $PLAY_NAME"}}]
+        self.assertFalse(self.run_steps(steps=steps, save_as="a")["isError"])
+        self.assertEqual(self.calls[0][1]["text"], "兔 ${SECRET_KEY} $PLAY_NAME")
+        self.assertEqual(mcp.load_play(self.server.play_path("a")), steps)
+        out = self.run_steps(steps=[{"tool": "type_text", "args": {"text": "${PLAY_MISSING}"}}])
+        self.assertIn("PLAY_MISSING", out["content"][0]["text"])
+
+    def test_save_only_when_all_passed_and_warn_about_passwords(self):
+        self.answers["key"] = [mcp._tool_error("UNKNOWN_INPUT", "x")]
+        self.run_steps(steps=[{"tool": "key"}], save_as="bad")
+        self.assertFalse(os.path.exists(self.server.play_path("bad")))
+        self.answers["type_text"] = [mcp._tool_text(mcp._json({"typed": 3, "text_now": "•••"}))]
+        out = json.loads(self.run_steps(steps=[{"tool": "type_text", "args": {"text": "abc"}}],
+                                        save_as="login")["content"][0]["text"])
+        self.assertIn("password", out["warning"])
+        self.assertTrue(self.run_steps(play="../login")["isError"])
+        self.assertFalse(self.run_steps(play="login")["isError"])
+
+    def test_images_only_from_the_last_step(self):
+        image = {"type": "image", "data": "eA==", "mimeType": "image/png"}
+        shot = {"content": [image, {"type": "text", "text": "Screenshot"}], "isError": False}
+        self.answers["screenshot"] = [shot, shot]
+        out = self.run_steps(steps=[{"tool": "screenshot"}, {"tool": "screenshot"}])
+        self.assertEqual([c["type"] for c in out["content"]], ["image", "text"])
+
+    def test_play_files_exit_codes(self):
+        import contextlib
+        import io
+        good, bad = self.server.play_path("good"), self.server.play_path("bad")
+        self.run_steps(steps=[{"tool": "ping"}], save_as="good")
+        with open(bad, "w", encoding="utf-8") as fh:
+            fh.write('{"version": 2}')
+        with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(mcp.play_files(self.server, [good]), 0)
+            self.calls.clear()
+            self.assertEqual(mcp.play_files(self.server, [good, bad]), 2)
+            self.assertEqual(self.calls, [])
+            self.answers["ping"] = [mcp._tool_error("CONNECTION_FAILED", "no game")]
+            self.assertEqual(mcp.play_files(self.server, [good, good]), 1)
+        self.assertIn("1 of 2 playthroughs passed", out.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

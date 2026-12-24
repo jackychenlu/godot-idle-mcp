@@ -17,7 +17,7 @@ func mcp_get_hotspots() -> Array:
 
 
 func mcp_list_commands() -> Array:
-	return [{"name": "reset", "args": {}}, {"name": "add_clicks", "args": {"n": "int"}}, {"name": "slow", "args": {}},
+	return [{"name": "reset", "args": {}}, {"name": "add_clicks", "args": {"n": "int"}}, {"name": "slow", "args": {}}, {"name": "freeze", "args": {"ms": "int"}},
 		{"name": "zoom", "args": {"factor": "float"}}]
 
 
@@ -26,7 +26,9 @@ func mcp_command(name: String, args: Dictionary) -> Variant:
 	match name:
 		"reset":
 			main.clicks = 0
+			get_viewport().gui_release_focus()  # or the next key test types into a field
 			main.name_field.text = ""
+			main.find_child("PasswordField", true, false).text = ""
 			main.status.text = "待命"
 			main.tab_hits = 0
 			return {"clicks": 0}
@@ -37,6 +39,9 @@ func mcp_command(name: String, args: Dictionary) -> Variant:
 			get_tree().root.content_scale_factor = float(args.get("factor", 1.0))
 			await get_tree().process_frame
 			return {"factor": get_tree().root.content_scale_factor}
+		"freeze":
+			OS.delay_msec(int(args.get("ms", 100)))
+			return {"done": true}
 		"slow":
 			await get_tree().create_timer(0.3).timeout
 			return {"done": true}

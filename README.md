@@ -1,8 +1,8 @@
 # godot-idle-mcp
 
-讓 AI agent 實際「玩」你的 Godot 遊戲來測試：看畫面、照字找按鈕點、打中文、按住方向鍵走路、等畫面切換、抓引擎錯誤、比對截圖，還能自己開關遊戲、同時開兩個客戶端測多人。原本為放置遊戲做的離線收益模擬也保留。
+讓 AI agent 實際「玩」你的 Godot 遊戲來測試：看畫面、照字找按鈕點、打中文、按住方向鍵走路、等畫面切換、抓引擎錯誤、比對截圖、量卡不卡，還能把試玩過程存成不需要 agent 就能重跑的測試。也能自己開關遊戲、同時開兩個客戶端測多人。原本為放置遊戲做的離線收益模擬也保留。
 
-> **English summary:** An original MCP server + Godot debug bridge for AI play-testing. Python 3 stdlib only (zero dependencies), Godot 4.5+ addon (4.7 tested), localhost-only TCP with token auth (the server checks an HMAC proof before it sends the token), fixed error codes, debug builds only, no eval. 27 tools: find/click nodes by visible text (plus game-declared hotspots for custom-drawn UI), dropdown picks, Unicode typing, input actions with hold, wait_for conditions, engine error capture, UI audit, screenshot baselines + diffs, game-defined state and commands, and launching/stopping several game instances. MIT licensed.
+> **English summary:** An original MCP server + Godot debug bridge for AI play-testing. Python 3 stdlib only (zero dependencies), Godot 4.5+ addon (4.7 tested), localhost-only TCP with token auth (the server checks an HMAC proof before it sends the token), fixed error codes, debug builds only, no eval. 29 tools: find/click nodes by visible text (plus game-declared hotspots for custom-drawn UI), dropdown picks, Unicode typing, input actions with hold, wait_for conditions, engine error capture, UI audit, screenshot baselines + diffs, frame-time measurements, several steps in one call, playthroughs you can save and replay as tests without an agent, game-defined state and commands, and launching/stopping several game instances. MIT licensed.
 
 ## 架構
 
@@ -72,7 +72,7 @@ env = { GODOT_BIN = "/path/to/godot", GODOT_PROJECT = "/path/to/your/game" }
 
 需求：Python 3.9+，不需要 pip install 任何東西。Godot 4.5+（引擎錯誤擷取用到 4.5 的 `Logger`；4.0–4.4 其他工具照常可用）。
 
-## 工具清單（27 個）
+## 工具清單（29 個）
 
 **開關遊戲**
 
@@ -92,6 +92,7 @@ env = { GODOT_BIN = "/path/to/godot", GODOT_PROJECT = "/path/to/your/game" }
 | `find_nodes(text_match, name, type, group, root, interactive_only)` | 照玩家看到的字（按鈕、標籤、輸入框提示字、tooltip）、名稱、型別找節點，回傳路徑、文字、範圍與中心座標。整棵樹都搜，包含 autoload 裡的 UI，也包含遊戲宣告的熱區（自己畫的分頁列、地圖上的 NPC，見下面 `mcp_get_hotspots`）。圖片按鈕附貼圖檔名；被捲動清單切掉的節點標 `clipped` |
 | `scene_tree(root, visible_only)` / `node_state(path, properties)` | 場景樹與節點屬性（唯讀） |
 | `ui_audit(root)` | 檢查畫面上看得到的問題：字被框切掉（`text_cut`）、字比自己的框長而畫到框外（`text_overflow`）、字被外層清單／面板切掉（`text_clipped`）、按鈕或輸入框跑出畫面、按鈕互相蓋住、大小為 0 的可點控制項 |
+| `performance(ms, wait, max_p95_ms)` | 遊戲順不順：FPS、每幀時間（平均／p50／p95／p99／最慢）、比中位數慢兩倍以上的幀數、draw call、節點／物件／記憶體數量與這段期間增加多少（找洩漏）。預設量接下來 3 秒；`wait=false` 改看剛剛過去的時間，例如打完一場之後。`max_p95_ms` 會多回傳 `passed`。有開 vsync 或 FPS 上限時，每幀時間不會低於上限 |
 | `game_state(key)` | 遊戲自己提供的狀態摘要（`mcp_get_state()`），`key` 取其中一項，如 `char.level` |
 | `engine_log(levels, contains, since_id)` | 遊戲內擷取的 SCRIPT ERROR、push_error、push_warning、print，附腳本位置 |
 
@@ -109,11 +110,39 @@ env = { GODOT_BIN = "/path/to/godot", GODOT_PROJECT = "/path/to/your/game" }
 | `game_command(name, args)` | 執行遊戲自己開放的除錯指令（`mcp_command()`），由遊戲決定有哪些 |
 | `set_time_scale(scale)` / `set_paused(paused)` | 快轉、慢放、暫停（bridge 暫停時照常回應） |
 | `idle_state` / `advance_offline(seconds)` | 放置遊戲用：狀態（同 `game_state`）、模擬離線收益，最多 7 天 |
+| `run_steps(steps / play, save_as, …)` | 一次跑很多步，遇到第一個失敗就停，見下一節 |
 | `ping` / `recent_logs` | bridge 活著沒、bridge 自己的事件紀錄 |
 
 每次工具呼叫後，若遊戲裡出現新的引擎錯誤，回應最後會附一行「⚠ N new engine error(s)」，agent 不用另外去看主控台就知道剛剛那步把遊戲弄壞了。
 
 故意不做的：`call_method`、任意程式碼執行、讀寫遊戲裡的檔案。agent 能做的就是上面這張表，加上你在遊戲端寫好的 `mcp_debug` 介面——權限邊界清楚。
+
+## 一次跑很多步，存成可以重跑的測試
+
+`run_steps` 把一串工具呼叫一次跑完，少掉來回等待：
+
+```json
+{"steps": [
+  {"tool": "click", "args": {"text_match": "開始遊戲"}},
+  {"tool": "type_text", "args": {"name": "PasswordField", "text": "${PLAY_PASSWORD}"}},
+  {"tool": "wait_for", "args": {"state_key": "screen", "equals": "town"}},
+  {"tool": "screenshot_compare", "args": {"baseline": "town"}}
+], "save_as": "login"}
+```
+
+- 要找節點的步驟會等它出現，最多 `step_timeout_ms`（預設 5000）。
+- 工具報錯、`screenshot_compare` 或 `performance` 沒通過、遊戲出現新的引擎錯誤，都算失敗並停在那一步。遊戲本來就會印錯誤時加 `"fail_on_engine_errors": false`。
+- 全部通過才會存檔，存在 artifacts 資料夾的 `login.play.json`；`run_steps(play="login")` 再跑一次。
+- 密碼寫成 `${PLAY_名稱}`，執行時從環境變數讀，不會寫進檔案。只認 `PLAY_` 開頭的變數，其他環境變數讀不到。
+
+存下來的檔案可以 commit 進遊戲專案，之後不需要 agent 就能重跑，CI 也能用：
+
+```bash
+GODOT_BIN=/path/to/godot GODOT_PROJECT=/path/to/your/game PLAY_PASSWORD=... \
+python3 server/godot_idle_mcp.py --play tests/login.play.json tests/shop.play.json
+```
+
+每個檔案都用空的 `user://` 開一個新遊戲（檔案裡自己有 `launch_game` 就照它的），印出每一步的結果。結束碼 `0` 全部通過、`1` 有失敗、`2` 檔案讀不了。截圖基準圖要跟著放在 `GODOT_IDLE_MCP_ARTIFACTS`：沒有基準圖時，`screenshot_compare` 會把這次的畫面存成基準並算通過，不想這樣就在那一步加 `"update_baseline": "never"`。
 
 ## 遊戲端介面：mcp_debug
 
@@ -192,6 +221,7 @@ localhost only、token 必填、送 token 前先驗證對方（HMAC，見 SECURI
 | `NO_FOCUS` | 沒有控制項有鍵盤焦點 |
 | `UNKNOWN_INPUT` | 不認得的按鍵、修飾鍵或 Input Map 動作 |
 | `TIMEOUT` | `wait_for` 等不到條件成立 |
+| `STEP_FAILED` | `run_steps` 的某一步跑完了但結果不對：畫面不同、太慢、出現引擎錯誤 |
 | `RENDER_FAILED` | 截圖失敗（沒有 renderer） |
 | `NOT_IMPLEMENTED` | 遊戲沒實作對應的 `mcp_debug` 方法 |
 | `UNSUPPORTED` | 這個 Godot 版本不支援（例如引擎 log 需要 4.5+） |

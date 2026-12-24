@@ -26,11 +26,15 @@ Environment variables:
                               "xvfb-run -a -s '-screen 0 1280x800x24'" on a
                               machine without a display.
 
+Without an MCP client, saved playthroughs can be replayed as tests:
+    python3 godot_idle_mcp.py --play login.play.json shop.play.json
+
 Original implementation; not affiliated with any commercial Godot MCP tool.
 """
 
 from __future__ import annotations
 
+import argparse
 import atexit
 import base64
 import hmac
@@ -61,6 +65,9 @@ MAX_COORD = 10000
 MAX_SWIPE_MS = 5000
 MAX_HOLD_MS = 10000
 MAX_WAIT_MS = 120000
+MAX_PERFORMANCE_MS = 60000
+MAX_STEPS = 200
+MAX_RUN_SECONDS = 600  # one run_steps call; --play has no limit
 MAX_OFFLINE_SECONDS = 7 * 24 * 3600  # one week
 MIN_TIME_SCALE = 0.05
 MAX_TIME_SCALE = 20.0
@@ -80,6 +87,7 @@ WAIT_STATES = {"exists", "visible", "gone", "enabled"}
 NAME_RE = re.compile(r"^[^\W_][\w.-]{0,99}$")  # letters (any script), digits, . _ -
 INSTANCE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 COMMAND_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+PLAY_VAR_RE = re.compile(r"\$\{(PLAY_[A-Z0-9_]+)\}")
 RESOLUTION_RE = re.compile(r"^\d{2,5}x\d{2,5}$")
 
 
@@ -104,6 +112,8 @@ ERROR_CODES = {
     # what the game found
     "NODE_NOT_FOUND", "ITEM_NOT_FOUND", "WRONG_TYPE", "NOT_VISIBLE", "DISABLED", "OUT_OF_VIEW",
     "NO_FOCUS", "UNKNOWN_INPUT", "TIMEOUT", "RENDER_FAILED", "NOT_IMPLEMENTED", "UNSUPPORTED", "GAME_ERROR",
+    # a step of run_steps ran, but its result is a failure (image differs, too slow, engine errors)
+    "STEP_FAILED",
     # an older bridge that sends no code
     "BRIDGE_ERROR",
 }
@@ -679,6 +689,11 @@ def validate(tool: str, params: dict[str, Any]) -> dict[str, Any]:
             raise ToolError("Parameter 'args' must be an object (max 16 KiB as JSON).")
         p["name"] = name
         p["args"] = args
+    elif tool == "performance":
+        p["ms"] = _int(params, "ms", 100, MAX_PERFORMANCE_MS, default=3000)
+        p["wait"] = _bool(params, "wait", True)
+        if "max_p95_ms" in params:
+            _num(params, "max_p95_ms", 0.1, 10000)
     elif tool == "recent_logs":
         p["limit"] = _int(params, "limit", 1, 200, default=50)
     elif tool == "engine_log":
@@ -868,6 +883,21 @@ TOOLS: list[dict[str, Any]] = [
         "inputSchema": _schema({"seconds": _NUM, "instance": _INSTANCE}, ["seconds"]),
     },
     {
+        "name": "performance",
+        "description": "How smoothly the game runs: FPS, frame time avg/p50/p95/p99/max in ms, frames slower than twice the median, draw calls, node/object/memory counts and how much they grew (leaks). Measures the next ms (default 3000); wait=false looks back at the last ms instead, e.g. right after a fight. max_p95_ms adds passed true/false. With vsync or max_fps on, frame time never drops below the cap.",
+        "inputSchema": _schema({"ms": _INT, "wait": _BOOL, "max_p95_ms": _NUM, "instance": _INSTANCE}),
+    },
+    {
+        "name": "run_steps",
+        "description": "Run several tool calls in one go and stop at the first failure: steps=[{tool, args}, ...]. Steps that need a node wait up to step_timeout_ms (default 5000) for it to appear. A step also fails when screenshot_compare or performance says passed=false, or the game logs a new engine error (fail_on_engine_errors=false to allow). save_as keeps the steps as a playthrough in the artifacts folder once they all pass; play=<name> runs a saved one again, and 'godot_idle_mcp.py --play' runs it without an agent (CI). Write passwords as ${PLAY_NAME}: read from the environment, never saved. Returns a short result per step; images only from the last step.",
+        "inputSchema": _schema({
+            "steps": {"type": "array", "items": {
+                "type": "object", "properties": {"tool": _STR, "args": {"type": "object"}}, "required": ["tool"]}},
+            "play": {"type": "string", "description": "Run this saved playthrough instead of steps."},
+            "save_as": {"type": "string", "description": "Name to save the steps under when they all pass."},
+            "step_timeout_ms": _INT, "fail_on_engine_errors": _BOOL, "instance": _INSTANCE}),
+    },
+    {
         "name": "engine_log",
         "description": "Engine errors, warnings and printed lines captured inside the game (SCRIPT ERROR, push_error, push_warning, print). Filter by levels (error/warning/script/shader/print/stderr) and contains; since_id returns only newer entries. Needs Godot 4.5+.",
         "inputSchema": _schema({"levels": {"type": "array", "items": _STR}, "contains": _STR,
@@ -904,7 +934,57 @@ TOOLS: list[dict[str, Any]] = [
     },
 ]
 TOOL_NAMES = {t["name"] for t in TOOLS}
-LOCAL_TOOLS = {"launch_game", "stop_game", "game_output", "screenshot_compare"}
+LOCAL_TOOLS = {"launch_game", "stop_game", "game_output", "screenshot_compare", "run_steps"}
+# tools that find a node first and do nothing when they cannot, so trying again is safe
+WAITING_TOOLS = {"click", "tap", "type_text", "select_option"}
+ACTING_TOOLS = WAITING_TOOLS | {"swipe", "key", "action", "game_command"}
+NOT_THERE_YET = {"NODE_NOT_FOUND", "ITEM_NOT_FOUND", "NOT_VISIBLE", "DISABLED", "OUT_OF_VIEW"}
+
+
+# --------------------------------------------------------------------------
+# Steps and playthrough files
+# --------------------------------------------------------------------------
+
+def check_steps(steps: Any) -> list:
+    """Check a list of steps before anything runs, so a typo in step 9 does not
+    show up after eight clicks."""
+    if not isinstance(steps, list) or not 1 <= len(steps) <= MAX_STEPS:
+        raise ToolError(f"'steps' must be a list of 1 to {MAX_STEPS} steps.")
+    for number, step in enumerate(steps, start=1):
+        if not isinstance(step, dict) or not isinstance(step.get("args", {}), dict) or set(step) - {"tool", "args"}:
+            raise ToolError(f'Step {number} must look like {{"tool": "click", "args": {{"text_match": "OK"}}}}.')
+        if step.get("tool") not in TOOL_NAMES or step["tool"] == "run_steps":
+            raise ToolError(f"Step {number}: '{step.get('tool')}' is not a tool that run_steps can run.")
+    return steps
+
+
+def load_play(path: str) -> list:
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError) as exc:
+        raise ToolError(f"Could not read the playthrough {path}: {exc}", "FILE_NOT_FOUND") from None
+    if not isinstance(data, dict) or data.get("version") != 1:
+        raise ToolError(f"{path} is not a playthrough this version can read (expected \"version\": 1).")
+    return check_steps(data.get("steps"))
+
+
+def expand_vars(value: Any, env: dict) -> Any:
+    """Fill in ${PLAY_...} from the environment. Only that prefix: steps must not
+    be able to read other variables, such as API keys."""
+    if isinstance(value, dict):
+        return {k: expand_vars(v, env) for k, v in value.items()}
+    if isinstance(value, list):
+        return [expand_vars(v, env) for v in value]
+    if not isinstance(value, str):
+        return value
+
+    def fill(match: "re.Match") -> str:
+        if match.group(1) not in env:
+            raise ToolError(f"Set the environment variable {match.group(1)}.", "NOT_CONFIGURED")
+        return env[match.group(1)]
+
+    return PLAY_VAR_RE.sub(fill, value)
 
 
 # --------------------------------------------------------------------------
@@ -1111,6 +1191,9 @@ class Server:
                 return _tool_error("GAME_EXITED", gone)
             return _tool_error(exc.code, str(exc), self._error_note(instance, client), exc.next_tool)
         note = self._error_note(instance, client)
+        if name == "performance" and "max_p95_ms" in arguments:
+            result = dict(result, passed=result["frame_ms"]["p95"] <= arguments["max_p95_ms"],
+                          max_p95_ms=arguments["max_p95_ms"])
         if name == "screenshot" and isinstance(result, dict) and result.get("png_base64"):
             return self._screenshot_result(arguments, result, note)
         return _tool_text(_json(result) + note)
@@ -1122,6 +1205,8 @@ class Server:
                     + params.get("frames", 0) / 10.0)
         if name in ("key", "action", "tap", "click"):
             return params.get("hold_ms", 0) / 1000.0 * 2 + 10.0
+        if name == "performance":
+            return params["ms"] / 1000.0 + 15.0
         if name == "swipe":
             return params.get("duration_ms", 0) / 1000.0 + 10.0
         if name in ("screenshot", "game_command", "ui_audit", "find_nodes"):
@@ -1199,6 +1284,128 @@ class Server:
                                 "mimeType": "image/png"})
         content.append({"type": "text", "text": _json(out) + note})
         return {"content": content, "isError": False}
+
+    # -- several steps, and playthroughs ------------------------------------
+
+    def play_path(self, name: str) -> str:
+        return self.artifact_path(name)[:-len(".png")] + ".play.json"
+
+    def _tool_run_steps(self, instance: str, arguments: dict) -> dict:
+        play = _name(arguments, "play")
+        save_as = _name(arguments, "save_as")
+        if (play is None) == (arguments.get("steps") is None):
+            raise ToolError("run_steps needs either 'steps' or 'play'.")
+        if play:
+            if save_as:
+                raise ToolError("'save_as' goes with 'steps', not with 'play'.")
+            path = self.play_path(play)
+            if not os.path.isfile(path):
+                raise ToolError(f"No playthrough '{play}' in the artifacts folder ({self.artifacts}).", "FILE_NOT_FOUND")
+            steps = load_play(path)
+        else:
+            steps = check_steps(arguments["steps"])
+        report = self.run_steps(
+            steps, instance, _int(arguments, "step_timeout_ms", 0, MAX_WAIT_MS, default=5000),
+            _bool(arguments, "fail_on_engine_errors", True), time.monotonic() + MAX_RUN_SECONDS)
+        images = report.pop("images")
+        error = report.pop("error", None)
+        if save_as and not error:
+            path = self.play_path(save_as)
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump({"version": 1, "steps": steps}, fh, ensure_ascii=False, indent=2)
+                fh.write("\n")
+            report["saved"] = path
+            if report.pop("typed_secret", None):
+                report["warning"] = ("The saved file holds a password as plain text. Write it as ${PLAY_PASSWORD} in "
+                                     "steps and set that environment variable, then save again.")
+        report.pop("typed_secret", None)
+        if error:
+            out = _tool_error(error["code"], f"Step {error['step']} ({error['tool']}) failed: {error['message']}")
+            out["content"][0]["text"] += "\n\n" + _json(report)
+        else:
+            out = _tool_text(_json(report))
+        out["content"] = images + out["content"]
+        return out
+
+    def run_steps(self, steps: list, instance: str = "default", step_timeout_ms: int = 5000,
+                  fail_on_engine_errors: bool = True, deadline: Optional[float] = None,
+                  on_step: Optional[Callable[[dict], None]] = None) -> dict:
+        """Run steps in order until one fails. error is set when one did."""
+        report: dict[str, Any] = {"passed": True, "total": len(steps), "results": [], "images": []}
+        for number, step in enumerate(steps, start=1):
+            tool = step["tool"]
+            started = time.monotonic()
+            error = None
+            out: dict = {"content": []}
+            if deadline is not None and started > deadline:
+                error = {"code": "TIMEOUT", "message": f"run_steps stops after {MAX_RUN_SECONDS} s; split the steps."}
+            else:
+                try:
+                    args = expand_vars(step.get("args", {}), self.env)
+                    args.setdefault("instance", instance)
+                    seen = self.seen_errors.get(args["instance"], 0) if isinstance(args["instance"], str) else 0
+                    out = self._run_step(tool, args, started + step_timeout_ms / 1000.0)
+                    error = self._step_error(tool, args, out, seen, fail_on_engine_errors)
+                except ToolError as exc:
+                    error = {"code": exc.code, "message": str(exc)}
+            text = out["content"][-1]["text"] if out["content"] else ""
+            row = {"step": number, "tool": tool, "ok": error is None,
+                   "ms": round((time.monotonic() - started) * 1000)}
+            if not error:
+                row["result"] = text if len(text) <= 300 else text[:300] + "…"
+            report["results"].append(row)
+            report["images"] = [c for c in out["content"] if c["type"] == "image"]
+            if tool == "type_text" and '"text_now":"•' in text \
+                    and not PLAY_VAR_RE.search(str(step.get("args", {}).get("text", ""))):
+                report["typed_secret"] = True
+            if on_step:
+                on_step(dict(row, message=error["message"] if error else ""))
+            if error:
+                report["passed"] = False
+                report["error"] = dict(error, step=number, tool=tool)
+                break
+        return report
+
+    def _run_step(self, tool: str, args: dict, retry_until: float) -> dict:
+        while True:
+            out = self.call_tool(tool, args)
+            code = out.get("structuredContent", {}).get("error", {}).get("code")
+            if tool not in WAITING_TOOLS or code not in NOT_THERE_YET or time.monotonic() >= retry_until:
+                return out
+            time.sleep(0.1)
+
+    def _step_error(self, tool: str, args: dict, out: dict, seen: int, engine_errors: bool) -> Optional[dict]:
+        text = out["content"][-1]["text"] if out["content"] else ""
+        if out["isError"]:
+            error = out.get("structuredContent", {}).get("error")
+            return error if error else {"code": "STEP_FAILED", "message": text}
+        try:
+            data = json.loads(text.split("\n\n⚠")[0])
+        except ValueError:
+            data = None
+        if not isinstance(data, dict):
+            data = {}
+        if tool in ("screenshot_compare", "performance") and data.get("passed") is False:
+            return {"code": "STEP_FAILED", "message": text}
+        if not engine_errors:
+            return None
+        if tool == "launch_game":
+            if data.get("startup_errors"):
+                return {"code": "STEP_FAILED", "message": "engine errors at startup: " + " | ".join(data["startup_errors"])}
+            return None
+        if tool in ACTING_TOOLS:
+            # the game may only handle the input a frame later; look again before moving on
+            self.call_tool("wait_for", {"frames": 2, "instance": args["instance"]})
+        if self.seen_errors.get(args["instance"], 0) > seen:
+            return {"code": "STEP_FAILED", "message": "the game logged new engine errors. " + self._latest_errors(args["instance"])}
+        return None
+
+    def _latest_errors(self, instance: str) -> str:
+        try:
+            log = self.bridge(instance).call("engine_log", {"levels": ["error", "script"], "limit": 3}, timeout=10.0)
+            return " | ".join(f"{e.get('text', '')} ({e.get('where', '')})" for e in log["entries"])
+        except (ToolError, KeyError, TypeError):
+            return "Read them with engine_log."
 
     def _tool_launch_game(self, instance: str, arguments: dict) -> dict:
         project = self.env.get("GODOT_PROJECT", "")
@@ -1363,7 +1570,43 @@ def handle_message(msg: Any, bridge_factory: Callable[[], BridgeClient]) -> Opti
     return Server(bridge_factory=lambda _instance: bridge_factory()).handle_message(msg)
 
 
-def main() -> int:
+def play_files(server: Server, paths: list, step_timeout_ms: int = 5000) -> int:
+    """Replay playthrough files, each in a freshly started game. 0 = all passed,
+    1 = a step failed, 2 = a file could not be read."""
+    try:
+        plays = [(path, load_play(path)) for path in paths]
+    except ToolError as exc:
+        print(f"{exc}", file=sys.stderr)
+        return 2
+    failed = 0
+    for path, steps in plays:
+        if not any(s["tool"] == "launch_game" for s in steps) and server.env.get("GODOT_PROJECT"):
+            steps = [{"tool": "launch_game", "args": {"clean_user_data": True}}] + steps
+        if any(s["tool"] == "launch_game" for s in steps):
+            server.ports.clear()  # free ports, so a game that is already open does not get in the way
+        print(f"{path}", flush=True)
+
+        def show(row: dict) -> None:
+            print(f"  {'ok  ' if row['ok'] else 'FAIL'} {row['step']:>3} {row['tool']} ({row['ms']} ms)", flush=True)
+            if row["message"]:
+                print("       " + row["message"].replace("\n", "\n       "), flush=True)
+
+        try:
+            report = server.run_steps(steps, step_timeout_ms=step_timeout_ms, on_step=show)
+        finally:
+            server.stop_all()
+        failed += not report["passed"]
+    print(f"{len(plays) - failed} of {len(plays)} playthroughs passed")
+    return 1 if failed else 0
+
+
+def main(argv: Optional[list] = None) -> int:
+    parser = argparse.ArgumentParser(description="MCP server for play-testing Godot games (stdio).")
+    parser.add_argument("--play", nargs="+", metavar="FILE",
+                        help="replay saved playthroughs as tests instead of serving MCP")
+    parser.add_argument("--step-timeout-ms", type=int, default=5000,
+                        help="with --play: how long a step waits for its node (default 5000)")
+    options = parser.parse_args(argv)
     server = Server()
     atexit.register(server.stop_all)
 
@@ -1372,6 +1615,8 @@ def main() -> int:
         sys.exit(0)
 
     signal.signal(signal.SIGTERM, _terminate)
+    if options.play:
+        return play_files(server, options.play, options.step_timeout_ms)
     for line in sys.stdin:
         line = line.strip()
         if not line:
