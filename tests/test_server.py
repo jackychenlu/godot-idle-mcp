@@ -689,7 +689,8 @@ class RunStepsTest(unittest.TestCase):
     def test_bad_steps_run_nothing(self):
         good = {"tool": "ping"}
         for steps in ([], "x", [good, {"tool": "nope"}], [good, {"tool": "run_steps"}], [good, {"tool": "ping", "args": 1}],
-                      [good, {"tool": "ping", "arguments": {}}], [good] * (mcp.MAX_STEPS + 1)):
+                      [good, {"tool": "ping", "arguments": {}}], [good, {"tool": ["ping"]}], [good, {"tool": {}}],
+                      [good] * (mcp.MAX_STEPS + 1)):
             self.assertTrue(self.run_steps(steps=steps)["isError"], steps)
         self.assertTrue(self.run_steps()["isError"])
         self.assertTrue(self.run_steps(steps=[good], play="x")["isError"])
