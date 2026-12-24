@@ -953,8 +953,10 @@ def check_steps(steps: Any) -> list:
     for number, step in enumerate(steps, start=1):
         if not isinstance(step, dict) or not isinstance(step.get("args", {}), dict) or set(step) - {"tool", "args"}:
             raise ToolError(f'Step {number} must look like {{"tool": "click", "args": {{"text_match": "OK"}}}}.')
-        if step.get("tool") not in TOOL_NAMES or step["tool"] == "run_steps":
-            raise ToolError(f"Step {number}: '{step.get('tool')}' is not a tool that run_steps can run.")
+        tool = step.get("tool")
+        # a list or object here cannot be looked up in a set
+        if not isinstance(tool, str) or tool not in TOOL_NAMES or tool == "run_steps":
+            raise ToolError(f"Step {number}: '{tool}' is not a tool that run_steps can run.")
     return steps
 
 
