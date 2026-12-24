@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- run_steps (28th tool): several tool calls in one go, stopping at the first
+  failure. Steps that need a node wait for it; a new engine error, a changed
+  screenshot or frames that are too slow fail the step. Steps that passed can
+  be saved as a playthrough (`save_as`) and run again (`play`).
+- `godot_idle_mcp.py --play FILE...` replays saved playthroughs without an
+  agent, each in a fresh game, with an exit code for CI.
+- performance (29th tool): FPS, frame-time percentiles, slow frames, draw
+  calls and growth of nodes/objects/memory. Needs the updated addon; an older
+  bridge answers UNKNOWN_METHOD.
+
 - CI (#7): the server tests on Python 3.9 and 3.14, and the live tests in a
   real Godot whose download is checked against a pinned SHA-512.
 - A playtest skill for agents (#6) in `skills/playtest/`.

@@ -240,6 +240,73 @@ class LiveBridgeTest(unittest.TestCase):
         out = self.data("game_output", {"contains": "bridge listening"})
         self.assertTrue(out["lines"])
 
+    def test_run_steps_and_replay_without_an_agent(self):
+        steps = [
+            {"tool": "game_command", "args": {"name": "reset"}},
+            {"tool": "click", "args": {"text_match": "加一"}},
+            {"tool": "wait_for", "args": {"state_key": "clicks", "equals": 1, "timeout_ms": 1000}},
+            {"tool": "type_text", "args": {"name": "PasswordField", "text": "${PLAY_PASSWORD}", "clear": True}},
+        ]
+        self.server.env["PLAY_PASSWORD"] = "hunter2"
+        out = self.data("run_steps", {"steps": steps, "save_as": "counter"})
+        self.assertTrue(out["passed"], out)
+        self.assertNotIn("warning", out)
+        path = out["saved"]
+        with open(path, encoding="utf-8") as fh:
+            self.assertNotIn("hunter2", fh.read())
+        self.assertTrue(self.data("run_steps", {"play": "counter"})["passed"])
+
+        def replay(play):
+            return subprocess.run(
+                [sys.executable, os.path.join(HERE, "..", "server", "godot_idle_mcp.py"), "--play", play],
+                env=dict(self.server.env, GODOT_IDLE_MCP_BACKGROUND="1"), stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, timeout=120)
+
+        done = replay(path)
+        self.assertEqual(done.returncode, 0, done.stdout.decode())
+        broken = os.path.join(self.tmp, "broken.play.json")
+        with open(broken, "w", encoding="utf-8") as fh:
+            json.dump({"version": 1, "steps": steps[:2] + [
+                {"tool": "wait_for", "args": {"state_key": "clicks", "equals": 2, "timeout_ms": 200}}]}, fh)
+        done = replay(broken)
+        self.assertEqual(done.returncode, 1, done.stdout.decode())
+        self.assertIn("Timed out", done.stdout.decode())
+
+    def test_run_steps_waits_for_a_node_and_stops_at_a_failure(self):
+        out = self.call("run_steps", {"steps": [
+            {"tool": "click", "args": {"text_match": "加一"}},
+            {"tool": "click", "args": {"text_match": "沒有這個字"}},
+            {"tool": "click", "args": {"text_match": "加一"}}], "step_timeout_ms": 400}, ok=False)
+        self.assertTrue(out["isError"])
+        self.assertEqual(out["structuredContent"]["error"]["code"], "NODE_NOT_FOUND")
+        self.assertIn("Step 2 (click)", out["content"][-1]["text"])
+        self.assertEqual(self.data("game_state", {"key": "clicks"})["value"], 1)
+
+    def test_run_steps_fails_on_engine_errors(self):
+        steps = [{"tool": "key", "args": {"name": "e"}}]
+        out = self.call("run_steps", {"steps": steps}, ok=False)
+        self.assertTrue(out["isError"])
+        self.assertIn("E pressed", out["content"][-1]["text"])
+        self.assertTrue(self.data("run_steps", {"steps": steps, "fail_on_engine_errors": False})["passed"])
+
+    def test_performance(self):
+        out = self.data("performance", {"ms": 500})
+        self.assertGreater(out["frames"], 5)
+        self.assertTrue(0.3 < out["seconds"] < 1.0, out)
+        ms = out["frame_ms"]
+        self.assertTrue(0 < ms["p50"] <= ms["p95"] <= ms["p99"] <= ms["max"], ms)
+        self.assertGreater(out["now"]["nodes"], 10)
+        self.assertIn("nodes", out["change"])
+        # a freeze that already happened shows up when looking back
+        self.data("game_command", {"name": "freeze", "args": {"ms": 200}})
+        back = self.data("performance", {"ms": 2000, "wait": False, "max_p95_ms": 10000})
+        self.assertGreaterEqual(back["frame_ms"]["max"], 190)
+        self.assertGreaterEqual(back["slow_frames"], 1)
+        self.assertTrue(back["passed"])
+        slow = self.call("run_steps", {"steps": [
+            {"tool": "performance", "args": {"ms": 200, "max_p95_ms": 0.1}}]}, ok=False)
+        self.assertEqual(slow["structuredContent"]["error"]["code"], "STEP_FAILED")
+
 
 if __name__ == "__main__":
     unittest.main()

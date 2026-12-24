@@ -35,9 +35,11 @@ const CONNECTION_DEADLINE_MS := 10000
 const MAX_LOG_ENTRIES := 200
 const MAX_OFFLINE_SECONDS := 604800.0
 const MAX_WAIT_MS := 120000
+const MAX_PERFORMANCE_MS := 60000
 const MAX_HOLD_MS := 10000
 const MAX_TEXT_CHARS := 2000
 const MAX_FOUND := 200
+const MAX_FRAME_TIMES := 65536
 const DEFAULT_TEXT_METAS := ["mcp_text"]
 
 const KEY_NAMES := {
@@ -56,6 +58,8 @@ var _peers: Array = []  # Array of {peer: StreamPeerTCP, buffer: PackedByteArray
 var _logs: Array[String] = []
 var _tree_count := 0
 var _engine_log: Object = null  # log_capture.gd (Godot 4.5+ Logger), or null
+var _frame_times := PackedInt64Array()  # ring of frame start times (usec), for performance
+var _frame_next := 0
 var _text_metas: Array = DEFAULT_TEXT_METAS.duplicate()
 
 
@@ -111,6 +115,11 @@ func _exit_tree() -> void:
 func _process(_delta: float) -> void:
 	if not _server.is_listening():
 		return
+	if _frame_times.size() < MAX_FRAME_TIMES:
+		_frame_times.append(Time.get_ticks_usec())
+	else:
+		_frame_times[_frame_next] = Time.get_ticks_usec()
+		_frame_next = (_frame_next + 1) % MAX_FRAME_TIMES
 	while _server.is_connection_available():
 		var peer := _server.take_connection()
 		if peer:
@@ -271,6 +280,8 @@ func _dispatch(method: String, params: Dictionary) -> Dictionary:
 			return _advance_offline(float(params.get("seconds", 0)))
 		"game_command":
 			return await _game_command(str(params.get("name", "")), params.get("args", {}))
+		"performance":
+			return await _performance(params)
 		"recent_logs":
 			var limit := clampi(int(params.get("limit", 50)), 1, MAX_LOG_ENTRIES)
 			return _ok({"logs": _logs.slice(maxi(0, _logs.size() - limit))})
@@ -319,6 +330,79 @@ func _game_info() -> Dictionary:
 	if debug and debug.has_method("mcp_list_commands"):
 		info["game_commands"] = _serialize(debug.call("mcp_list_commands"), 0)
 	return info
+
+
+## Frame times over the last (or, with wait, the next) `ms` milliseconds, plus
+## what the engine counts right now. Real time, whatever Engine.time_scale is.
+func _performance(params: Dictionary) -> Dictionary:
+	var ms := clampi(int(params.get("ms", 3000)), 100, MAX_PERFORMANCE_MS)
+	var wait := bool(params.get("wait", true))
+	var before := _counters()
+	if wait:
+		await _sleep_ms(ms)
+		await get_tree().process_frame
+	var after := _counters()
+	var from := Time.get_ticks_usec() - ms * 1000
+	var frames := PackedFloat64Array()
+	var previous := -1
+	for i in _frame_times.size():
+		var at := _frame_times[(_frame_next + i) % _frame_times.size()]
+		# a frame that began before the window still counts if it ended inside it
+		if previous >= 0 and at >= from:
+			frames.append((at - previous) / 1000.0)
+		previous = at
+	if frames.is_empty():
+		return _fail("No frame finished in the last %d ms." % ms, "TIMEOUT")
+	var total := 0.0
+	for f in frames:
+		total += f
+	var sorted := frames.duplicate()
+	sorted.sort()
+	var median := sorted[_rank_index(sorted.size(), 0.5)]
+	var slow := 0
+	for f in frames:
+		if f > median * 2.0:
+			slow += 1
+	var result := {
+		"frames": frames.size(),
+		"seconds": snappedf(total / 1000.0, 0.001),
+		"fps": snappedf(frames.size() / total * 1000.0, 0.1),
+		"frame_ms": {
+			"avg": snappedf(total / frames.size(), 0.01),
+			"p50": snappedf(median, 0.01),
+			"p95": snappedf(sorted[_rank_index(sorted.size(), 0.95)], 0.01),
+			"p99": snappedf(sorted[_rank_index(sorted.size(), 0.99)], 0.01),
+			"max": snappedf(sorted[sorted.size() - 1], 0.01),
+		},
+		"slow_frames": slow,
+		"now": after,
+		"vsync": DisplayServer.window_get_vsync_mode() != DisplayServer.VSYNC_DISABLED,
+		"max_fps": Engine.max_fps,
+	}
+	if wait:
+		var change := {}
+		for k in ["nodes", "orphan_nodes", "objects", "memory_mb"]:
+			change[k] = snappedf(after[k] - before[k], 0.01)
+		result["change"] = change
+	return _ok(result)
+
+
+## Nearest-rank percentile: the smallest value at least `q` of the frames fit under.
+func _rank_index(size: int, q: float) -> int:
+	return clampi(ceili(size * q) - 1, 0, size - 1)
+
+
+func _counters() -> Dictionary:
+	return {
+		"nodes": int(Performance.get_monitor(Performance.OBJECT_NODE_COUNT)),
+		"orphan_nodes": int(Performance.get_monitor(Performance.OBJECT_ORPHAN_NODE_COUNT)),
+		"objects": int(Performance.get_monitor(Performance.OBJECT_COUNT)),
+		"memory_mb": snappedf(Performance.get_monitor(Performance.MEMORY_STATIC) / 1048576.0, 0.01),
+		"draw_calls": int(Performance.get_monitor(Performance.RENDER_TOTAL_DRAW_CALLS_IN_FRAME)),
+		"primitives": int(Performance.get_monitor(Performance.RENDER_TOTAL_PRIMITIVES_IN_FRAME)),
+		"process_ms": snappedf(Performance.get_monitor(Performance.TIME_PROCESS) * 1000.0, 0.01),
+		"physics_ms": snappedf(Performance.get_monitor(Performance.TIME_PHYSICS_PROCESS) * 1000.0, 0.01),
+	}
 
 
 func _autoload_names() -> Array:
