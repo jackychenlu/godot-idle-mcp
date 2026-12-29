@@ -10,6 +10,8 @@
   <img src="https://img.shields.io/badge/%E6%8E%88%E6%AC%8A-MIT-30363d?style=for-the-badge" alt="授權: MIT">
 </p>
 
+<h3><a href="README.en.md">English</a> | 繁體中文</h3>
+
 讓 AI agent <b>實際「玩」你的 Godot 遊戲</b>來測試：<br>
 看畫面、照字找按鈕點、打中文、按住方向鍵走路、抓引擎錯誤。
 
@@ -20,8 +22,6 @@
 </div>
 
 也能自己開關遊戲、同時開兩個客戶端測多人、比對截圖、量卡不卡，還能把試玩過程存成不需要 agent 就能重跑的測試。原本為放置遊戲做的離線收益模擬也保留。
-
-> **English summary:** An original MCP server + Godot debug bridge for AI play-testing. Python 3 stdlib only (zero dependencies), Godot 4.5+ addon (4.7 tested), localhost-only TCP with token auth (the server checks an HMAC proof before it sends the token), fixed error codes, debug builds only, no eval. 29 tools: find/click nodes by visible text (plus game-declared hotspots for custom-drawn UI), dropdown picks, Unicode typing, input actions with hold, wait_for conditions, engine error capture, UI audit, screenshot baselines + diffs, frame-time measurements, several steps in one call, playthroughs you can save and replay as tests without an agent, game-defined state and commands, and launching/stopping several game instances. MIT licensed.
 
 ## 功能特色 🎯
 
