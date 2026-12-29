@@ -1,28 +1,73 @@
-# godot-idle-mcp
+<div align="center">
 
-讓 AI agent 實際「玩」你的 Godot 遊戲來測試：看畫面、照字找按鈕點、打中文、按住方向鍵走路、等畫面切換、抓引擎錯誤、比對截圖、量卡不卡，還能把試玩過程存成不需要 agent 就能重跑的測試。也能自己開關遊戲、同時開兩個客戶端測多人。原本為放置遊戲做的離線收益模擬也保留。
+<h1>godot-idle-mcp 🎮🤖</h1>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/godot-4.5%2B-478cbf?style=for-the-badge" alt="godot: 4.5+">
+  <img src="https://img.shields.io/badge/python-3.9%2B-3776ab?style=for-the-badge" alt="python: 3.9+">
+  <img src="https://img.shields.io/badge/%E5%B7%A5%E5%85%B7-29%20%E5%80%8B-6f42c1?style=for-the-badge" alt="工具: 29 個">
+  <img src="https://img.shields.io/badge/%E7%9B%B8%E4%BE%9D%E5%A5%97%E4%BB%B6-%E6%B2%92%E6%9C%89-2c7a4b?style=for-the-badge" alt="相依套件: 沒有">
+  <img src="https://img.shields.io/badge/%E6%8E%88%E6%AC%8A-MIT-30363d?style=for-the-badge" alt="授權: MIT">
+</p>
+
+讓 AI agent <b>實際「玩」你的 Godot 遊戲</b>來測試：<br>
+看畫面、照字找按鈕點、打中文、按住方向鍵走路、抓引擎錯誤。
+
+<br>
+
+![agent 用這些工具開啟倖存者小遊戲，打到升級畫面時拍的截圖](docs/images/playing.png)
+
+</div>
+
+也能自己開關遊戲、同時開兩個客戶端測多人、比對截圖、量卡不卡，還能把試玩過程存成不需要 agent 就能重跑的測試。原本為放置遊戲做的離線收益模擬也保留。
 
 > **English summary:** An original MCP server + Godot debug bridge for AI play-testing. Python 3 stdlib only (zero dependencies), Godot 4.5+ addon (4.7 tested), localhost-only TCP with token auth (the server checks an HMAC proof before it sends the token), fixed error codes, debug builds only, no eval. 29 tools: find/click nodes by visible text (plus game-declared hotspots for custom-drawn UI), dropdown picks, Unicode typing, input actions with hold, wait_for conditions, engine error capture, UI audit, screenshot baselines + diffs, frame-time measurements, several steps in one call, playthroughs you can save and replay as tests without an agent, game-defined state and commands, and launching/stopping several game instances. MIT licensed.
 
-## 架構
+## 功能特色 🎯
 
-```
-AI agent (Claude Code / Codex / ...)
-    │  MCP over stdio (JSON-RPC)
-    ▼
-server/godot_idle_mcp.py   ← Python 3 標準函式庫，零相依
-    │  ├─ launch_game：啟動／關閉遊戲、收主控台輸出、多開
-    │  ├─ 截圖存檔與比對（純 Python PNG 解碼）
-    │  │  TCP 127.0.0.1，token 認證（先用 hello 驗證對方知道 token 才送），一次呼叫一條連線
-    ▼
-addons/godot_idle_mcp/bridge.gd  ← Godot autoload，只在 debug build 啟動
-addons/godot_idle_mcp/log_capture.gd ← 引擎錯誤／警告／print 擷取（Godot 4.5+ Logger）
-    │
-    ▼
-你的遊戲（可選實作 mcp_debug 介面：狀態、指令、離線收益）
+- [x] **照玩家看到的字找按鈕**，不用寫座標，中文也可以
+- [x] **等條件成立再繼續**，不用猜要睡幾秒
+- [x] **引擎一出錯就知道**：每一步之後都會附上新的錯誤
+- [x] **檢查畫面**：字被切掉、按鈕跑出畫面、互相蓋住
+- [x] **截圖比對和效能**：畫面變了多少、每幀花多少時間
+- [x] **存成測試**：試玩過程可以在 CI 重跑，不需要 agent
+- [x] **同時開多個遊戲**，測組隊和多人
+- [x] **權限邊界清楚**：只在本機、只在 debug build、不能執行任意程式碼
+
+## 它看得到什麼 📺
+
+這是測試用的小遊戲。`type_text` 打了「小柴」，`click` 按了兩次「加一」；`ui_audit` 會指出右邊被蓋住的按鈕和下面被切掉的字：
+
+![測試專案的畫面：輸入框裡是「小柴」，計數是 2，右邊有被蓋住的按鈕和被切掉的文字](docs/images/fixture.png)
+
+兩張圖都是用這個工具的 `screenshot` 在 Godot 4.7.1 拍的。
+
+## 環境需求 📦
+
+| 需要 | 用途 |
+| :-- | :-- |
+| Godot 4.5 以上 | 執行遊戲。4.0–4.4 也能用，但抓不到引擎錯誤；測過的是 4.7 |
+| Python 3.9 以上 | 執行 MCP 伺服器，不用 `pip install` |
+| Claude Code、Codex 或其他 MCP 客戶端 | 操作遊戲的 agent。重跑存好的測試時不需要 |
+| `xvfb` | 只有沒有螢幕的機器才需要 |
+
+## 運作方式 🧭
+
+```mermaid
+flowchart TD
+    A["AI agent<br>Claude Code、Codex …"] <-->|"MCP over stdio"| S["server/godot_idle_mcp.py<br>Python 標準函式庫"]
+    S -->|"launch_game<br>開啟、關閉、收輸出"| G["你的遊戲"]
+    S <-->|"TCP 127.0.0.1<br>token 認證"| B["bridge.gd<br>autoload，只在 debug build"]
+    B --- G
+    L["log_capture.gd<br>抓引擎錯誤"] --- G
+    L --> B
+    D["mcp_debug<br>遊戲自己提供的<br>狀態和指令（選用）"] --- G
+    S --> F["artifacts 資料夾<br>截圖、測試檔"]
 ```
 
-## 安裝
+bridge 只在本機、只在 debug build 啟動。伺服器會先確認對方知道 token，才把 token 送出去。
+
+## 安裝 🚀
 
 ### 1. Godot 端（每個遊戲專案一次）
 
@@ -72,7 +117,7 @@ env = { GODOT_BIN = "/path/to/godot", GODOT_PROJECT = "/path/to/your/game" }
 
 需求：Python 3.9+，不需要 pip install 任何東西。Godot 4.5+（引擎錯誤擷取用到 4.5 的 `Logger`；4.0–4.4 其他工具照常可用）。
 
-## 工具清單（29 個）
+## 工具清單（29 個） 🧰
 
 **開關遊戲**
 
@@ -117,7 +162,7 @@ env = { GODOT_BIN = "/path/to/godot", GODOT_PROJECT = "/path/to/your/game" }
 
 故意不做的：`call_method`、任意程式碼執行、讀寫遊戲裡的檔案。agent 能做的就是上面這張表，加上你在遊戲端寫好的 `mcp_debug` 介面——權限邊界清楚。
 
-## 一次跑很多步，存成可以重跑的測試
+## 一次跑很多步，存成可以重跑的測試 🔁
 
 `run_steps` 把一串工具呼叫一次跑完，少掉來回等待：
 
@@ -144,7 +189,7 @@ python3 server/godot_idle_mcp.py --play tests/login.play.json tests/shop.play.js
 
 每個檔案都用空的 `user://` 開一個新遊戲（檔案裡自己有 `launch_game` 就照它的），印出每一步的結果。結束碼 `0` 全部通過、`1` 有失敗、`2` 檔案讀不了。截圖基準圖要跟著放在 `GODOT_IDLE_MCP_ARTIFACTS`：沒有基準圖時，`screenshot_compare` 會把這次的畫面存成基準並算通過，不想這樣就在那一步加 `"update_baseline": "never"`。
 
-## 遊戲端介面：mcp_debug
+## 遊戲端介面：mcp_debug 🔌
 
 在 autoload 或主場景放一個節點，加入 group `mcp_debug`，實作需要的方法（都可選）：
 
@@ -163,7 +208,7 @@ python3 server/godot_idle_mcp.py --play tests/login.play.json tests/shop.play.js
 
 `mcp_get_state` 放「agent 要等的東西」最有用，例如 `screen`、`busy`（請求進行中）、`open_windows`。agent 就能寫 `wait_for(state_key="screen", equals="town")`，而不是猜要等幾秒。
 
-## 典型流程（agent 會這樣用）
+## 典型流程（agent 會這樣用） 📋
 
 ```text
 launch_game(args=["--server=http://127.0.0.1:8080"], resolution="1024x576", clean_user_data=true, background=true)
@@ -184,7 +229,7 @@ engine_log(levels=["error","script"])
 launch_game(instance="member", ...)        # 第二個客戶端測多人
 ```
 
-## 試玩測試的 skill
+## 試玩測試的 skill 🎓
 
 [`skills/playtest/SKILL.md`](skills/playtest/SKILL.md) 教 agent 怎麼用這些工具測遊戲：操作、等待、斷言，引擎錯誤一律算失敗，並分清楚哪些真的跑過。Claude Code 的安裝方式是把資料夾複製到遊戲專案：
 
@@ -193,11 +238,11 @@ mkdir -p .claude/skills
 cp -r /path/to/godot-idle-mcp/skills/playtest .claude/skills/godot-playtest
 ```
 
-## 安全
+## 安全 🔒
 
 localhost only、token 必填、送 token 前先驗證對方（HMAC，見 SECURITY.md）、debug build only、無 eval、參數雙邊驗證、訊息大小與連線時間上限。`launch_game` 只會開設定好的 `GODOT_BIN` 與 `GODOT_PROJECT`，agent 給的參數一律放在 `--` 之後（只有遊戲讀得到）。截圖只寫進 artifacts 資料夾，檔名不能含路徑。威脅模型與使用規則見 [SECURITY.md](SECURITY.md)。**不要在 release build 啟用，不要把 port 對外開。**
 
-## 錯誤碼
+## 錯誤碼 🚦
 
 工具出錯時，回應文字以固定的錯誤碼開頭（例如 `NODE_NOT_FOUND: Node not found: ...`），同時放在 `structuredContent.error`：`{"code", "message", "next"}`。`next` 是通常有幫助的下一個工具（例如 `find_nodes`），沒有就省略。agent 可以照錯誤碼分支，不用解析文字。
 
@@ -228,7 +273,33 @@ localhost only、token 必填、送 token 前先驗證對方（HMAC，見 SECURI
 | `GAME_ERROR` | 遊戲自己的 `mcp_debug` 方法回報錯誤或回傳型別不對 |
 | `BRIDGE_ERROR` | 舊版 bridge 回的錯誤，沒有錯誤碼 |
 
-## 測試
+## 常見問題 🤔
+
+### ❓ `CONNECTION_FAILED`，連不上遊戲
+
+遊戲沒開，或外掛沒啟用。看遊戲主控台有沒有 `bridge listening on 127.0.0.1:6510`。沒有 token 時 bridge 不會啟動。
+
+### ❓ `BRIDGE_UNVERIFIED`
+
+遊戲端和伺服器端的 token 不一樣，或別的程式佔了那個 port。最簡單的方式是改用 `launch_game`，token 會自動產生。
+
+### ❓ `find_nodes` 找不到我自己畫的按鈕
+
+用 `_draw` 畫的按鈕不是節點。請實作 `mcp_get_hotspots()`，或看截圖用 `tap(x, y)`。
+
+### ❓ 會不會留在正式版裡？
+
+release build 永遠不會啟動 bridge。不過還是不要把真的 token commit 進公開 repo。
+
+## 限制 ⚠️
+
+- 自己畫的 UI（一個控制項用 `_draw` 畫出整排按鈕、用 `gui_input` 判斷點哪裡）`find_nodes` 找不到個別按鈕：在 `mcp_debug` 節點實作 `mcp_get_hotspots()` 列出它們的字與範圍，agent 就能照字點；不想實作就只能看截圖用 `tap(x, y)`。
+- `wait_for(changed=true)` 跟呼叫當下的值比；如果動作在呼叫前就完成了，請改用 `equals`。
+- swipe 的拖曳事件是合成的；若你的 UI 用 `gui_input` 判斷手勢，可能需要實測確認行為一致。
+- 一次呼叫一條 TCP 連線，簡單但不適合高頻輪詢；要等東西請用 `wait_for`（在遊戲裡每幀檢查）。
+- `set_time_scale` 影響遊戲內時間；用真實時間戳算的離線收益請用 `advance_offline`。
+
+## 開發 🛠️
 
 ```bash
 python3 -m unittest discover -s tests -v
@@ -246,14 +317,6 @@ python3 -m unittest tests.test_godot_live -v
 
 CI 在每次 push 到 `main` 和 PR 時跑這兩組測試，第二組用固定版本的 Godot；有任何一項被略過就算失敗。
 
-## 限制
+## 版本與授權 📝
 
-- 自己畫的 UI（一個控制項用 `_draw` 畫出整排按鈕、用 `gui_input` 判斷點哪裡）`find_nodes` 找不到個別按鈕：在 `mcp_debug` 節點實作 `mcp_get_hotspots()` 列出它們的字與範圍，agent 就能照字點；不想實作就只能看截圖用 `tap(x, y)`。
-- `wait_for(changed=true)` 跟呼叫當下的值比；如果動作在呼叫前就完成了，請改用 `equals`。
-- swipe 的拖曳事件是合成的；若你的 UI 用 `gui_input` 判斷手勢，可能需要實測確認行為一致。
-- 一次呼叫一條 TCP 連線，簡單但不適合高頻輪詢；要等東西請用 `wait_for`（在遊戲裡每幀檢查）。
-- `set_time_scale` 影響遊戲內時間；用真實時間戳算的離線收益請用 `advance_offline`。
-
-## 版本
-
-0.4.0，MIT License。變更紀錄見 [CHANGELOG.md](CHANGELOG.md)。
+0.4.0，MIT License，見 [LICENSE](LICENSE)。變更紀錄見 [CHANGELOG.md](CHANGELOG.md)。
